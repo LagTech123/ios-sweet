@@ -1,0 +1,97 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -925,9 +925,10 @@
+ 		    (option64 & MACH64_RCV_TIMEOUT)) {
+ 			ipc_port_t mqport = ip_object_to_port(object);
+ 			kagura_rcv_port = mqport;
+-			printf("KAGURA MQ: tid=%llu rcv=0x%x port=0x%llx msgcount=%u empty=%d\n",
++			printf("KAGURA MQ: tid=%llu rcv=0x%x port=0x%llx id=0x%x msgcount=%u empty=%d\n",
+ 			    (unsigned long long)thread_tid(self), rcv_name,
+ 			    (unsigned long long)mqport,
++			    kagura_last_id((uint32_t)thread_tid(self)),
+ 			    (unsigned int)mqport->ip_messages.imq_msgcount,
+ 			    ipc_kmsg_queue_empty(&mqport->ip_messages.imq_messages));
+ 		}
+@@ -971,9 +972,10 @@
+ 	mr = mach_msg_receive_results();
+ 	/* 0191: actual outcome (0 = success, 0x10004003 = MACH_RCV_TIMED_OUT). */
+ 	if (kagura_rcv_port != IP_NULL) {
+-		printf("KAGURA MR: tid=%llu rcv=0x%x port=0x%llx mr=0x%x\n",
++		printf("KAGURA MR: tid=%llu rcv=0x%x port=0x%llx id=0x%x mr=0x%x\n",
+ 		    (unsigned long long)thread_tid(self), rcv_name,
+-		    (unsigned long long)kagura_rcv_port, mr);
++		    (unsigned long long)kagura_rcv_port,
++		    kagura_last_id((uint32_t)thread_tid(self)), mr);
+ 	}
+ 	/* release ref on ith_object */
+ 
+@@ -987,6 +989,36 @@
+  * The blocked service name lives only in the process's memory; printf goes to
+  * pstore because kprintf is not mirrored in this build. */
+ static uint32_t kagura_machmsg_sb_count;
++
++/* 0197: remember the last msgh_id seen on each thread. Receive-only waits have
++ * no id in the trap args, so this lets KAGURA MQ:/MR: name a stable identifier
++ * instead of a boot-unstable port name/object. */
++#define KAGURA_LASTID_SLOTS 32
++static uint32_t kagura_lastid_tid[KAGURA_LASTID_SLOTS];
++static uint32_t kagura_lastid_id[KAGURA_LASTID_SLOTS];
++static uint32_t kagura_lastid_slot;
++
++static void
++kagura_note_id(uint32_t id)
++{
++	uint32_t t = (uint32_t)thread_tid(current_thread());
++
++	kagura_lastid_tid[kagura_lastid_slot] = t;
++	kagura_lastid_id[kagura_lastid_slot] = id;
++	kagura_lastid_slot = (kagura_lastid_slot + 1) % KAGURA_LASTID_SLOTS;
++}
++
++static uint32_t
++kagura_last_id(uint32_t tid)
++{
++	int i;
++
++	for (i = KAGURA_LASTID_SLOTS - 1; i >= 0; i--) {
++		if (kagura_lastid_tid[i] == tid)
++			return kagura_lastid_id[i];
++	}
++	return 0;
++}
+ static uint32_t kagura_machmsg_lsd_count;
+ static uint32_t kagura_machmsg_lnd_count;
+ 
+@@ -1022,19 +1054,19 @@
+ 	char runbuf[96];
+ 	const char *proc;
+ 	bool is_sb, is_lnd, printed = false;
++
++	(void)combined;
+ 	int i, j, n, len;
+ 
+ 	proc_name(proc_selfpid(), pname, (int)sizeof(pname));
+ 	if (strncmp(pname, "SpringBoard", 12) == 0) {
+ 		proc = "SpringBoard";
+ 		is_sb = true;
+-		if (kagura_machmsg_sb_count >= 64)
++		if (kagura_machmsg_sb_count >= 256)
+ 			return;
+ 		kagura_machmsg_sb_count++;
+-		/* xpc_connection_send_message_with_reply_sync uses one
+-		 * mach_msg with BOTH send and receive options set. */
+-		if (!combined)
+-			return;
++		/* 0197: log send-only calls too, so a later receive-only wait
++		 * can be correlated with the request that created it. */
+ 	} else if (strncmp(pname, "launchd", 8) == 0) {
+ 		/* 0188: MIG lookup replies have no printable body, so log
+ 		 * launchd sends unconditionally with forced hex. */
+@@ -1074,6 +1106,7 @@
+ 		msgh_id = kagura_rd32(&buf[20]);
+ 		msgh_bits = kagura_rd32(&buf[0]);
+ 	}
++	kagura_note_id(msgh_id);
+ 	printf("KAGURA MACHMSG: proc=%s tid=%llu bits=0x%x sz=%u remote=0x%x local=0x%x id=0x%x\n",
+ 	    proc, (unsigned long long)thread_tid(current_thread()), msgh_bits,
+ 	    send_size, remote, local, msgh_id);
