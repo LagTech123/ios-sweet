@@ -1,0 +1,96 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -875,6 +875,65 @@
+  *      All of mach_msg_receive error codes.
+  */
+ static mach_msg_return_t
++/* 0198: receive-path exemption. sbxpc_skip_ids only gates combined SEND|RCV;
++ * the five real stalls are receive-only with a userspace RCV_TIMEOUT. */
++static char kagura_rcv_skip_ids[128];
++static uint32_t kagura_rcv_skip_val[16];
++static int kagura_rcv_skip_n = -1;
++static uint32_t kagura_last_id(uint32_t tid);
++
++static uint32_t
++kagura_rcv_hex32(const char *p)
++{
++	uint32_t v = 0;
++
++	while (*p) {
++		char c = *p++;
++		uint32_t d;
++
++		if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
++		else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a') + 10;
++		else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A') + 10;
++		else break;
++		v = (v << 4) | d;
++	}
++	return v;
++}
++
++static void
++kagura_rcv_parse_ids(void)
++{
++	extern boolean_t PE_parse_boot_argn(const char *, void *, int);
++	const char *t;
++	int n = 0;
++
++	if (kagura_rcv_skip_n >= 0)
++		return;
++	kagura_rcv_skip_n = 0;
++	(void)PE_parse_boot_argn("sbxpc_rcv_skip_ids",
++	    kagura_rcv_skip_ids, sizeof(kagura_rcv_skip_ids));
++	for (t = kagura_rcv_skip_ids; *t != '\0' && n < 16; ) {
++		kagura_rcv_skip_val[n++] = kagura_rcv_hex32(t);
++		while (*t != '\0' && *t != ',')
++			t++;
++		if (*t == ',')
++			t++;
++	}
++	kagura_rcv_skip_n = n;
++}
++
++static bool
++kagura_rcv_id_skipped(uint32_t id)
++{
++	int i;
++
++	for (i = 0; i < kagura_rcv_skip_n; i++) {
++		if (kagura_rcv_skip_val[i] == id)
++			return true;
++	}
++	return false;
++}
++
+ mach_msg_trap_receive(
+ 	/* shared args between send and receive */
+ 	mach_vm_address_t   msg_addr,
+@@ -931,6 +990,27 @@
+ 			    kagura_last_id((uint32_t)thread_tid(self)),
+ 			    (unsigned int)mqport->ip_messages.imq_msgcount,
+ 			    ipc_kmsg_queue_empty(&mqport->ip_messages.imq_messages));
++		}
++	}
++
++	/* 0198: exempt receive-only waits whose last id is listed. */
++	{
++		extern int proc_selfpid(void);
++		extern void proc_name(int pid, char *buf, int size);
++		char ename[32];
++
++		proc_name(proc_selfpid(), ename, (int)sizeof(ename));
++		if (strncmp(ename, "SpringBoard", 12) == 0 &&
++		    (option64 & MACH64_RCV_TIMEOUT)) {
++			uint32_t eid = kagura_last_id((uint32_t)thread_tid(self));
++
++			kagura_rcv_parse_ids();
++			if (kagura_rcv_id_skipped(eid)) {
++				printf("KAGURA RCVEXEMPT: tid=%llu rcv=0x%x id=0x%x\n",
++				    (unsigned long long)thread_tid(self), rcv_name, eid);
++				option64 &= ~MACH64_RCV_TIMEOUT;
++				msg_timeout = 0;
++			}
+ 		}
+ 	}
+ 
