@@ -1,0 +1,92 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -1098,8 +1098,9 @@
+ 			return kagura_lastid_id[i];
+ 	}
+ 	return 0;
+ }
++static uint32_t kagura_machmsg_bbd_count;
+ static uint32_t kagura_machmsg_lsd_count;
+ static uint32_t kagura_machmsg_lnd_count;
+ 
+ extern int proc_selfpid(void);
+@@ -1132,9 +1133,9 @@
+ 	char pname[32];
+ 	char buf[256];
+ 	char runbuf[96];
+ 	const char *proc;
+-	bool is_sb, is_lnd, printed = false;
++	bool is_sb, is_lnd, is_bbd = false, printed = false;
+ 
+ 	(void)combined;
+ 	int i, j, n, len;
+ 
+@@ -1155,8 +1156,17 @@
+ 		is_lnd = true;
+ 		if (kagura_machmsg_lnd_count >= 256)
+ 			return;
+ 		kagura_machmsg_lnd_count++;
++	} else if (strncmp(pname, "backboardd", 10) == 0) {
++		/* 0201: send-only trace of backboardd. This function is called
++		 * only under MACH_SEND_MSG, so receives are not logged. */
++		proc = "backboardd";
++		is_sb = false;
++		is_bbd = true;
++		if (kagura_machmsg_bbd_count >= 64)
++			return;
++		kagura_machmsg_bbd_count++;
+ 	} else if (strncmp(pname, "lsd", 4) == 0) {
+ 		proc = "lsd";
+ 		is_sb = false;
+ 		if (kagura_machmsg_lsd_count >= 8)
+@@ -1175,22 +1185,34 @@
+ 	}
+ 	if (len < 64)
+ 		return;
+ 	/* lsd keeps the original content filter; SpringBoard does not. */
+-	if (!is_sb && !is_lnd && !kagura_has_apple_string(buf, len))
++	if (!is_sb && !is_lnd && !is_bbd && !kagura_has_apple_string(buf, len))
+ 		return;
+ 
+-	/* mach_msg_overwrite has its header in the user buffer, not in args. */
+-	if (remote == 0 && local == 0 && msgh_id == 0) {
++	/* 0201: mach_msg2 carries msgh_id in the trap args (authoritative).
++	 * Only the mach_msg_overwrite fallback reads it from the user buffer;
++	 * a bodyless message (sz < sizeof(mach_msg_header_t)) has no msgh_id
++	 * field there, so that value is garbage and must never be logged or
++	 * stored in the per-thread last-id table. */
++	bool id_from_body = (remote == 0 && local == 0 && msgh_id == 0);
++	if (id_from_body) {
+ 		remote  = kagura_rd32(&buf[8]);
+ 		local   = kagura_rd32(&buf[12]);
+ 		msgh_id = kagura_rd32(&buf[20]);
+ 		msgh_bits = kagura_rd32(&buf[0]);
+ 	}
++	bool id_valid = !id_from_body || send_size >= 24;
++	if (!id_valid) {
++		printf("KAGURA MACHMSG IDINVAL: proc=%s tid=%llu sz=%u (bodyless; ignoring id)\n",
++		    proc, (unsigned long long)thread_tid(current_thread()), send_size);
++		msgh_id = 0;
++	}
+ 	kagura_note_id(msgh_id);
+-	printf("KAGURA MACHMSG: proc=%s tid=%llu bits=0x%x sz=%u remote=0x%x local=0x%x id=0x%x\n",
++	printf("KAGURA MACHMSG: proc=%s tid=%llu bits=0x%x sz=%u remote=0x%x local=0x%x id=0x%x%s\n",
+ 	    proc, (unsigned long long)thread_tid(current_thread()), msgh_bits,
+-	    send_size, remote, local, msgh_id);
++	    send_size, remote, local, msgh_id,
++	    (is_bbd && msgh_id == 0x2d50) ? " SCREENINFO" : "");
+ 
+ 	for (i = 0; i < len; ) {
+ 		if (buf[i] < 0x20 || buf[i] >= 0x7f) {
+ 			i++;
+@@ -1210,9 +1232,9 @@
+ 		printed = true;
+ 	}
+ 	/* A sync call with no printable service name still needs to be
+ 	 * identifiable, so show the first 32 bytes. */
+-	if (!printed || is_lnd) {
++	if (!printed || is_lnd || is_bbd) {
+ 		printf("KAGURA MACHMSG:  proc=%s hex:", proc);
+ 		for (i = 0; i < 32 && i < len; i++)
+ 			printf(" %02x", (unsigned char)buf[i]);
+ 		printf("\n");
