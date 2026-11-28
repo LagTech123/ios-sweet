@@ -1,0 +1,123 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -1114,6 +1114,44 @@
+  * Distinct marker KAGURA SBXPC TIMEOUT: shows exactly which call was cut off. */
+ static uint32_t kagura_sbxpc_timeout_ms = 30000;
+ static uint32_t kagura_sbxpc_budget = 512;
++static char kagura_sbxpc_skip_ids[128];
++
++static uint32_t
++kagura_hex32(const char *p)
++{
++	uint32_t v = 0;
++
++	while (*p) {
++		char c = *p++;
++		uint32_t d;
++
++		if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
++		else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a') + 10;
++		else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A') + 10;
++		else break;
++		v = (v << 4) | d;
++	}
++	return v;
++}
++
++static bool
++kagura_sbxpc_id_skipped(uint32_t id)
++{
++	const char *t = kagura_sbxpc_skip_ids;
++
++	if (*t == '\0')
++		return false;
++	for (;;) {
++		const char *c;
++
++		if (kagura_hex32(t) == id)
++			return true;
++		c = strchr(t, ',');
++		if (c == NULL)
++			return false;
++		t = c + 1;
++	}
++}
+ static uint32_t kagura_sbxpc_timeout_count;
+ static bool kagura_sbxpc_inited;
+ 
+@@ -1121,7 +1159,7 @@
+     int max_arg);
+ 
+ static bool
+-kagura_sbxpc_want(uint64_t orig_options)
++kagura_sbxpc_want(uint64_t orig_options, uint32_t msgh_id)
+ {
+ 	char pname[32];
+ 
+@@ -1131,7 +1169,11 @@
+ 		    &kagura_sbxpc_timeout_ms, sizeof(kagura_sbxpc_timeout_ms));
+ 		(void)PE_parse_boot_argn("sbxpc_budget",
+ 		    &kagura_sbxpc_budget, sizeof(kagura_sbxpc_budget));
+-	}
++		(void)PE_parse_boot_argn("sbxpc_skip_ids",
++		    kagura_sbxpc_skip_ids, sizeof(kagura_sbxpc_skip_ids));
++	}
++	if (kagura_sbxpc_id_skipped(msgh_id))
++		return false;
+ 	if ((orig_options & (MACH64_SEND_MSG | MACH64_RCV_MSG)) !=
+ 	    (MACH64_SEND_MSG | MACH64_RCV_MSG))
+ 		return false;
+@@ -1195,16 +1237,17 @@
+ 	 */
+ 	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
+ 	option32 &= ~MACH_SEND_FILTER_NONFATAL;
++	/* 0195: read id before the exemption check */
++	uint32_t sb_remote = 0, sb_local = 0, sb_id = 0;
++	char sb_hdr[24];
++
++	if (copyin((user_addr_t)args->msg, sb_hdr, sizeof(sb_hdr)) == 0) {
++		sb_remote = kagura_rd32(&sb_hdr[8]);
++		sb_local = kagura_rd32(&sb_hdr[12]);
++		sb_id = kagura_rd32(&sb_hdr[20]);
++	}
+ 	/* 0184: fail-fast SpringBoard sync XPC receive */
+-	if (kagura_sbxpc_want((uint64_t)args->option)) {
+-		uint32_t sb_remote = 0, sb_local = 0, sb_id = 0;
+-		char sb_hdr[24];
+-
+-		if (copyin((user_addr_t)args->msg, sb_hdr, sizeof(sb_hdr)) == 0) {
+-			sb_remote = kagura_rd32(&sb_hdr[8]);
+-			sb_local = kagura_rd32(&sb_hdr[12]);
+-			sb_id = kagura_rd32(&sb_hdr[20]);
+-		}
++	if (kagura_sbxpc_want((uint64_t)args->option, sb_id)) {
+ 		printf("KAGURA SBXPC TIMEOUT: tid=%llu remote=0x%x local=0x%x id=0x%x origopts=0x%x origtmo=%u newtmo=%u\n",
+ 		    (unsigned long long)thread_tid(current_thread()),
+ 		    sb_remote, sb_local, sb_id, (unsigned int)args->option,
+@@ -1358,7 +1401,8 @@
+ 	option64 &= ~MACH64_SEND_FILTER_NONFATAL;
+ 	vector_msg = (option64 & MACH64_MSG_VECTOR);
+ 	/* 0184: fail-fast SpringBoard sync XPC receive */
+-	if (kagura_sbxpc_want(args->options)) {
++	if (kagura_sbxpc_want(args->options,
++		    (uint32_t)(args->msgh_voucher_and_id >> 32))) {
+ 		printf("KAGURA SBXPC TIMEOUT: tid=%llu remote=0x%x local=0x%x id=0x%x origopts=0x%llx origtmo=%u newtmo=%u\n",
+ 		    (unsigned long long)thread_tid(current_thread()),
+ 		    (uint32_t)args->msgh_remote_and_local_port,
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2649,7 +2649,13 @@
+ 	if (ser != NULL && dict != NULL && dict->serialize(ser)) {
+ 		text = ser->text();
+ 	}
+-	IOLog("IOK %s: %s %.240s -> %s\n", name, what, text, result);
++	/* 0195: rate-limit repeated matching lines (backboardd loops ~500x). */
++	{
++		static uint32_t kagura_iok_log_count;
++
++		if (++kagura_iok_log_count <= 8 || (kagura_iok_log_count % 64) == 0)
++			IOLog("IOK %s: %s %.240s -> %s\n", name, what, text, result);
++	}
+ 	OSSafeReleaseNULL(ser);
+ }
+ #endif
