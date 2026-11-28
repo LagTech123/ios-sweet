@@ -1,0 +1,124 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -875,8 +875,12 @@
+  *      All of mach_msg_receive error codes.
+  */
+ /* 0198: receive-path exemption. sbxpc_skip_ids only gates combined SEND|RCV;
+  * the five real stalls are receive-only with a userspace RCV_TIMEOUT. */
++/* 0203: passive backboardd receive-side trace budgets. */
++static uint32_t kagura_bbd_rcv_count;
++static uint32_t kagura_bbd_mq_count;
++static bool kagura_bbd_si_logged;
+ static char kagura_rcv_skip_ids[128];
+ static uint32_t kagura_rcv_skip_val[16];
+ static int kagura_rcv_skip_n = -1;
+ static uint32_t kagura_last_id(uint32_t tid);
+@@ -947,8 +951,10 @@
+ 	mach_port_name_t    rcv_name)
+ {
+ 	ipc_object_t object;
+ 	ipc_port_t kagura_rcv_port = IP_NULL;
++	bool kagura_bbd_proc = false;
++	uint32_t kagura_bbd_qid = 0;
+ 
+ 	thread_t           self = current_thread();
+ 	ipc_space_t        space = current_space();
+ 	mach_msg_return_t  mr = MACH_MSG_SUCCESS;
+@@ -970,8 +976,18 @@
+ 		}
+ 		return mr;
+ 	}
+ 	/* hold ref for object */
++	/* 0203: identify backboardd once per receive call. */
++	{
++		extern int proc_selfpid(void);
++		extern void proc_name(int pid, char *buf, int size);
++		char bname[32];
++
++		proc_name(proc_selfpid(), bname, (int)sizeof(bname));
++		kagura_bbd_proc = (strncmp(bname, "backboardd", 10) == 0);
++	}
++
+ 	/* 0188: for SpringBoard's forced-timeout receives, report whether a reply
+ 	 * is already queued on the local receive port. If queued>0, the reply is
+ 	 * present and this is a receive/wakeup bug, not a missing service. */
+ 	{
+@@ -992,8 +1008,35 @@
+ 			    ipc_kmsg_queue_empty(&mqport->ip_messages.imq_messages));
+ 		}
+ 	}
+ 
++	/* 0203 secondary signal: a request already queued at receive entry.
++	 * Reads lock-free like 0188; capped separately at 16 lines so idle
++	 * traffic cannot flood pstore nor consume the 64 post-receive slots.
++	 * A request arriving while backboardd is already blocked is caught
++	 * by the post-receive trace below. */
++	if (kagura_bbd_proc && kagura_bbd_mq_count < 16) {
++		ipc_port_t bqport = ip_object_to_port(object);
++		unsigned int qcount =
++		    (unsigned int)bqport->ip_messages.imq_msgcount;
++
++		if (qcount > 0) {
++			ipc_kmsg_t qkmsg = ipc_kmsg_queue_first(
++			    &bqport->ip_messages.imq_messages);
++
++			kagura_bbd_qid = (qkmsg != IKM_NULL) ?
++			    (uint32_t)ikm_header(qkmsg)->msgh_id : 0;
++			kagura_bbd_mq_count++;
++			if (kagura_bbd_qid == 0x2d50)
++				kagura_bbd_si_logged = true;
++			printf("KAGURA BBD MQ: tid=%llu rcv=0x%x port=0x%llx sync=0x%x msgcount=%u qid=0x%x%s\n",
++			    (unsigned long long)thread_tid(self), rcv_name,
++			    (unsigned long long)bqport, sync_send, qcount,
++			    kagura_bbd_qid,
++			    (kagura_bbd_qid == 0x2d50) ? " SCREENINFO" : "");
++		}
++	}
++
+ 	/* 0198: exempt receive-only waits whose last id is listed. */
+ 	{
+ 		extern int proc_selfpid(void);
+ 		extern void proc_name(int pid, char *buf, int size);
+@@ -1055,8 +1098,42 @@
+ 		printf("KAGURA MR: tid=%llu rcv=0x%x port=0x%llx id=0x%x mr=0x%x\n",
+ 		    (unsigned long long)thread_tid(self), rcv_name,
+ 		    (unsigned long long)kagura_rcv_port,
+ 		    kagura_last_id((uint32_t)thread_tid(self)), mr);
++	}
++	/* 0203 primary: successful receive only. The header is in the user's
++	 * receive buffer; copy 24 bytes (16/8 fallback) and log the REAL
++	 * remote/local/id. Idle blocked receives cost no budget. */
++	if (kagura_bbd_proc && mr == MACH_MSG_SUCCESS) {
++		mach_msg_header_t bbdhdr = {};
++		size_t hlen = sizeof(bbdhdr);
++		bool bbd_si;
++
++		if (copyin(msg_addr, &bbdhdr, hlen) != 0) {
++			hlen = 16;
++			if (copyin(msg_addr, &bbdhdr, hlen) != 0) {
++				hlen = 8;
++				if (copyin(msg_addr, &bbdhdr, hlen) != 0)
++					hlen = 0;
++			}
++		}
++		kagura_bbd_qid = (hlen >= sizeof(bbdhdr)) ?
++		    (uint32_t)bbdhdr.msgh_id : 0;
++		/* 0203: the decisive 0x2d50 receive is logged unconditionally once,
++		 * even if 64 general slots were consumed by earlier traffic. */
++		bbd_si = (kagura_bbd_qid == 0x2d50 && !kagura_bbd_si_logged);
++		if (kagura_bbd_rcv_count < 64 || bbd_si) {
++			if (kagura_bbd_qid == 0x2d50)
++				kagura_bbd_si_logged = true;
++			if (!bbd_si)
++				kagura_bbd_rcv_count++;
++			printf("KAGURA BBD RCV: tid=%llu rcv=0x%x port=0x%llx remote=0x%x local=0x%x id=0x%x mr=0x%x%s\n",
++			    (unsigned long long)thread_tid(self), rcv_name,
++			    (unsigned long long)kagura_rcv_port,
++			    (uint32_t)bbdhdr.msgh_remote_port,
++			    (uint32_t)bbdhdr.msgh_local_port, kagura_bbd_qid, mr,
++			    (kagura_bbd_qid == 0x2d50) ? " SCREENINFO" : "");
++		}
+ 	}
+ 	/* release ref on ith_object */
+ 
+ 	return mr;
