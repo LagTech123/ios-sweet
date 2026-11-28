@@ -1,9 +1,9 @@
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -875,6 +875,65 @@
+@@ -874,6 +874,65 @@
+  *  Returns:
   *      All of mach_msg_receive error codes.
   */
- static mach_msg_return_t
 +/* 0198: receive-path exemption. sbxpc_skip_ids only gates combined SEND|RCV;
 + * the five real stalls are receive-only with a userspace RCV_TIMEOUT. */
 +static char kagura_rcv_skip_ids[128];
@@ -63,9 +63,9 @@
 +	return false;
 +}
 +
+ static mach_msg_return_t
  mach_msg_trap_receive(
  	/* shared args between send and receive */
- 	mach_vm_address_t   msg_addr,
 @@ -931,6 +990,27 @@
  			    kagura_last_id((uint32_t)thread_tid(self)),
  			    (unsigned int)mqport->ip_messages.imq_msgcount,
