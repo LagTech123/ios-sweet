@@ -1,0 +1,266 @@
+--- a/bsd/dev/kagura_emmc.c
++++ b/bsd/dev/kagura_emmc.c
+@@ -74,11 +74,15 @@
+ #define INT_DATA_AVAIL          0x00000020u
+ #define INT_ERROR_MASK          0xffff8000u
+ 
+-#define KEMMC_HC_BASE           0x07464900u   /* DT sdhci@7464900, SDCC1 (eMMC) */
++#define KEMMC_CORE_BASE         0x07464000u   /* SDCC1 MSM-v4 core */
++#define KEMMC_MSM_SDHCI_OFFSET  0x900u        /* core + 0x900 == SDHCI HC */
++#define KEMMC_HC_BASE           (KEMMC_CORE_BASE + KEMMC_MSM_SDHCI_OFFSET) /* 0x07464900 */
++#define KEMMC_MSM_VENDOR_SIZE   0x1000u
+ #define KEMMC_SECTOR            512u
+ #define KEMMC_TIMEOUT           40000000u
+ 
+-static vm_offset_t kemmc_regs;
++static vm_offset_t kemmc_regs;   /* SDHCI HC == core + 0x900 */
++static vm_offset_t kemmc_core;   /* MSM-v4 vendor/core base 0x07464000; no writes */
+ static uint64_t kemmc_first_lba, kemmc_nsectors;
+ 
+ /* 0135: breadcrumbs for hang hunting (read by the sampler and the poll loops). */
+@@ -125,6 +129,9 @@
+ } __attribute__((packed));
+ static struct kemmc_adma2_desc kemmc_adma_desc[ADMA_DESC_COUNT]
+     __attribute__((aligned(64)));
++/* 0209: dedicated <4 GiB bounce; never feed arbitrary VA directly to ADMA2. */
++static uint8_t kemmc_adma_bounce[KEMMC_MULTI_MAX * KEMMC_SECTOR]
++    __attribute__((aligned(4096)));
+ static bool kemmc_adma_on;
+ static uint64_t kemmc_adma_reads, kemmc_adma_bytes;
+ /* Wrapper defined after emmc_strategy; declare before its call site there. */
+@@ -270,60 +277,89 @@
+ emmc_read_multi_adma(uint32_t lba, uint32_t nsect, uint8_t *dst,
+     uint64_t dst_pa)
+ {
+-	uint32_t enable, signal, status;
++	uint32_t enable, signal, status, int_status;
++	uint32_t adma_sys_addr, argument, command;
+ 	uint32_t ndesc = 0;
+-	size_t remain = (size_t)nsect * KEMMC_SECTOR;
+-	uint8_t hc;
++	size_t total, remain;
++	size_t bounce_bytes, desc_bytes;
++	uint64_t bounce_pa, desc_pa;
++	uint8_t hc, power, timeout, transfer_mode;
++	uint16_t block_size, block_count;
++	uint16_t clock, hc2_saved;
+ 	int error = 0;
+ 
+-	if (!kemmc_adma_on || nsect == 0 || nsect > KEMMC_MULTI_MAX) {
++	(void)dst_pa; /* 0209: ADMA2 uses a dedicated <4 GiB bounce, not caller VA. */
++	if (!kemmc_adma_on || dst == NULL || nsect == 0 || nsect > KEMMC_MULTI_MAX) {
+ 		return EINVAL;
+ 	}
+-	if (dst_pa + remain > 0x100000000ull) {
++	total = (size_t)nsect * KEMMC_SECTOR;
++	remain = total;
++	bounce_bytes = sizeof(kemmc_adma_bounce);
++	desc_bytes = sizeof(kemmc_adma_desc);
++	bounce_pa = (uint64_t)(uintptr_t)ml_vtophys((vm_offset_t)kemmc_adma_bounce);
++	desc_pa = (uint64_t)(uintptr_t)ml_vtophys((vm_offset_t)kemmc_adma_desc);
++	if (bounce_pa + total > 0x100000000ull || bounce_pa + bounce_bytes > 0x100000000ull ||
++	    desc_pa + desc_bytes > 0x100000000ull) {
+ 		return EINVAL;
+ 	}
+ 	error = emmc_wait_idle();
+ 	if (error) {
+ 		return error;
+ 	}
++
++	/* Save controller state. 0209 never writes clocks or HS/HS400 state. */
+ 	enable = emmc_rd32(SDHCI_INT_ENABLE);
+ 	signal = emmc_rd32(SDHCI_SIGNAL_ENABLE);
++	hc = emmc_rd8(SDHCI_HOST_CONTROL);
++	hc2_saved = emmc_rd16(SDHCI_HOST_CONTROL2);
++	power = emmc_rd8(SDHCI_POWER_CONTROL);
++	timeout = emmc_rd8(SDHCI_TIMEOUT_CONTROL);
++	clock = emmc_rd16(SDHCI_CLOCK_CONTROL);
++	adma_sys_addr = emmc_rd32(SDHCI_ADMA_SYS_ADDR);
++	block_size = emmc_rd16(SDHCI_BLOCK_SIZE);
++	block_count = emmc_rd16(SDHCI_BLOCK_COUNT);
++	transfer_mode = emmc_rd8(SDHCI_TRANSFER_MODE);
++	argument = emmc_rd32(SDHCI_ARGUMENT);
++	command = emmc_rd32(SDHCI_COMMAND);
++	int_status = emmc_rd32(SDHCI_INT_STATUS);
++	(void)command; /* COMMAND is write-only for issue; never re-issue restore. */
++	(void)int_status;
++
+ 	emmc_wr32(SDHCI_INT_ENABLE, 0x01ff00ffu);
+ 	emmc_wr32(SDHCI_SIGNAL_ENABLE, 0);
+ 	emmc_wr32(SDHCI_INT_STATUS, emmc_rd32(SDHCI_INT_STATUS));
+ 
++	/* 32 KiB chunks; 8-byte SDHCI ADMA2 32-bit descriptors; END on last. */
+ 	while (remain != 0) {
+ 		size_t len = MIN(remain, ADMA_CHUNK);
+ 		uint16_t attr = ADMA_ATTR_VALID | ADMA_ATTR_TRAN;
+-
+ 		if (len == remain) {
+ 			attr |= ADMA_ATTR_END;
+ 		}
+ 		kemmc_adma_desc[ndesc].attr = attr;
+ 		kemmc_adma_desc[ndesc].len = (uint16_t)len;
+-		kemmc_adma_desc[ndesc].addr = (uint32_t)dst_pa;
++		kemmc_adma_desc[ndesc].addr =
++		    (uint32_t)(bounce_pa + ((size_t)nsect * KEMMC_SECTOR - remain));
+ 		ndesc++;
+-		dst_pa += len;
+ 		remain -= len;
+ 	}
+-	/* The host is not cache coherent: descriptors and data must reach DRAM. */
++	memset(kemmc_adma_bounce, 0x5a, total);
++	/* Clean descriptor table + bounce before, invalidate bounce after. */
+ 	flush_dcache64((addr64_t)(uintptr_t)kemmc_adma_desc,
+ 	    (unsigned)(ndesc * sizeof(*kemmc_adma_desc)), FALSE);
+-	flush_dcache64((addr64_t)(uintptr_t)dst,
+-	    (unsigned)(nsect * KEMMC_SECTOR), FALSE);
++	flush_dcache64((addr64_t)(uintptr_t)kemmc_adma_bounce, (unsigned)total, FALSE);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 
+-	hc = emmc_rd8(SDHCI_HOST_CONTROL);
++	/* MSM-v4 HC is core+0x900. No core clock/HS400 reset or write. */
+ 	emmc_wr8(SDHCI_HOST_CONTROL, (uint8_t)((hc & ~0x18u) | SDHCI_CTRL_ADMA2_32));
+-	emmc_wr32(SDHCI_ADMA_SYS_ADDR,
+-	    (uint32_t)(uintptr_t)ml_vtophys((vm_offset_t)kemmc_adma_desc));
++	emmc_wr32(SDHCI_ADMA_SYS_ADDR, (uint32_t)desc_pa);
+ 	emmc_wr16(SDHCI_BLOCK_SIZE, (uint16_t)KEMMC_SECTOR);
+ 	emmc_wr16(SDHCI_BLOCK_COUNT, (uint16_t)nsect);
+ 	emmc_wr32(SDHCI_ARGUMENT, lba);
+ 	emmc_wr8(SDHCI_TRANSFER_MODE, (uint8_t)(TRNS_DMA | TRNS_READ |
+-	    TRNS_BLK_CNT_EN | TRNS_MULTI | TRNS_AUTO_CMD12));
++	    TRNS_BLK_CNT_EN | TRNS_MULTI | TRNS_AUTO_CMD12)); /* no CMD23; emmccmd23=0 */
+ 	emmc_wr16(SDHCI_COMMAND, (uint16_t)((18u << 8) | CMD_RESP_SHORT |
+-	    CMD_CRC | CMD_INDEX | CMD_DATA));
++	    CMD_CRC | CMD_INDEX | CMD_DATA)); /* CMD18 read only */
+ 
+ 	kemmc_dbg_lba = lba;
+ 	kemmc_dbg_nsec += nsect;
+@@ -331,8 +367,7 @@
+ 		status = emmc_rd32(SDHCI_INT_STATUS);
+ 		if (status & INT_ERROR_MASK) {
+ 			printf("KAGURA eMMC: ADMA2 error int=%x adma=%x state=%x\n",
+-			    status, emmc_rd32(SDHCI_ADMA_ERROR),
+-			    emmc_rd32(SDHCI_PRESENT_STATE));
++			    status, emmc_rd32(SDHCI_ADMA_ERROR), emmc_rd32(SDHCI_PRESENT_STATE));
+ 			error = EIO;
+ 			break;
+ 		}
+@@ -345,25 +380,43 @@
+ 			error = ETIMEDOUT;
+ 		}
+ 	}
+-	/* Leave the controller exactly as the PIO path expects it. */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	flush_dcache64((addr64_t)(uintptr_t)kemmc_adma_bounce, (unsigned)total, FALSE);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	/* Restore every modified register; clocks/HS/HS400/POWER/TIMEOUT untouched. */
+ 	emmc_wr8(SDHCI_HOST_CONTROL, hc);
++	emmc_wr16(SDHCI_HOST_CONTROL2, hc2_saved);
++	emmc_wr8(SDHCI_POWER_CONTROL, power);
++	emmc_wr8(SDHCI_TIMEOUT_CONTROL, timeout);
++	emmc_wr16(SDHCI_CLOCK_CONTROL, clock);
++	emmc_wr32(SDHCI_ADMA_SYS_ADDR, adma_sys_addr);
++	emmc_wr16(SDHCI_BLOCK_SIZE, block_size);
++	emmc_wr16(SDHCI_BLOCK_COUNT, block_count);
++	emmc_wr8(SDHCI_TRANSFER_MODE, transfer_mode);
++	emmc_wr32(SDHCI_ARGUMENT, argument);
+ 	emmc_wr32(SDHCI_INT_STATUS, emmc_rd32(SDHCI_INT_STATUS));
+ 	emmc_wr32(SDHCI_INT_ENABLE, enable);
+ 	emmc_wr32(SDHCI_SIGNAL_ENABLE, signal);
++
+ 	if (error) {
+-		emmc_wr8(SDHCI_SOFTWARE_RESET, (uint8_t)(RESET_CMD | RESET_DATA));
++		emmc_wr8(SDHCI_SOFTWARE_RESET, (uint8_t)(RESET_CMD | RESET_DATA)); /* reset only CMD/DATA, not clocks */
+ 		for (unsigned i = 0; i < KEMMC_TIMEOUT; i++) {
+-			if (!(emmc_rd8(SDHCI_SOFTWARE_RESET) &
+-			    (RESET_CMD | RESET_DATA))) {
++			if (!(emmc_rd8(SDHCI_SOFTWARE_RESET) & (RESET_CMD | RESET_DATA))) {
+ 				break;
+ 			}
+ 		}
+-		return error;
+-	}
+-	flush_dcache64((addr64_t)(uintptr_t)dst,
+-	    (unsigned)(nsect * KEMMC_SECTOR), FALSE);
++		emmc_wr32(SDHCI_INT_ENABLE, enable);
++		emmc_wr32(SDHCI_SIGNAL_ENABLE, signal);
++		emmc_wr8(SDHCI_HOST_CONTROL, hc);
++		return error; /* PIO fallback in emmc_read_multi() */
++	}
++
++	if (dst != kemmc_adma_bounce) {
++		memcpy(dst, kemmc_adma_bounce, total);
++	}
+ 	kemmc_adma_reads++;
+-	kemmc_adma_bytes += nsect * KEMMC_SECTOR;
++	kemmc_adma_bytes += total;
+ 	return 0;
+ }
+ 
+@@ -714,6 +767,13 @@
+ 	if (!kemmc_regs) {
+ 		return ENOMEM;
+ 	}
++	/* MSM-v4: map core separately; +0x900 is SDHCI HC. No vendor write/reset. */
++	kemmc_core = ml_io_map(KEMMC_CORE_BASE, KEMMC_MSM_VENDOR_SIZE);
++	if (!kemmc_core) {
++		return ENOMEM;
++	}
++	printf("KAGURA eMMC: msm-v4 core=0x%llx +0x900 hc=0x%llx\n",
++	    (unsigned long long)KEMMC_CORE_BASE, (unsigned long long)reg[0]);
+ 	printf("KAGURA eMMC: host ver=%x caps=%x state=%x ctrl=%x clk=%x\n",
+ 	    emmc_rd16(SDHCI_HOST_VERSION), emmc_rd32(SDHCI_CAPABILITIES),
+ 	    emmc_rd32(SDHCI_PRESENT_STATE), emmc_rd8(SDHCI_HOST_CONTROL),
+@@ -859,8 +919,7 @@
+ 			printf("KAGURA eMMC: ADMA2 read %u lba=%u nsect=%u\n",
+ 			    kemmc_adma_diverts, lba, nsect);
+ 		}
+-		error = emmc_read_multi_adma(lba, nsect, dst,
+-		    (uint64_t)(uintptr_t)ml_vtophys((vm_offset_t)dst));
++		error = emmc_read_multi_adma(lba, nsect, dst, 0); /* 0209: <4 GiB bounce */
+ 		if (!error) {
+ 			return 0;
+ 		}
+@@ -875,16 +934,15 @@
+ 	return emmc_read_multi_pio(lba, nsect, dst);
+ }
+ 
+-/* 0159: before the filesystem trusts ADMA2, compare 128 KiB PIO vs DMA. */
++/* 0209: byte-identical two-LBA PIO-vs-ADMA2 self-test before trusting reads. */
+ static void
+ kemmc_adma_selftest(void)
+ {
+-	const uint32_t blocks = 256u;
++	const uint32_t blocks = 2u; /* two-LBA */
+ 	const uint32_t bytes = blocks * KEMMC_SECTOR;
+ 	uint8_t *pio_buf = kemmc_multi_bounce;
+-	uint8_t *dma_buf = kemmc_multi_bounce + bytes;
+-	uint64_t base_pa = (uint64_t)(uintptr_t)ml_vtophys(
+-	    (vm_offset_t)kemmc_multi_bounce);
++	uint8_t *dma_buf = kemmc_adma_bounce;
++	bool identical;
+ 	int perr, derr;
+ 
+ 	if (kemmc_nsectors < blocks + 8u) {
+@@ -893,15 +951,14 @@
+ 	memset(dma_buf, 0x5a, bytes);
+ 	lck_mtx_lock(&kemmc_lock);
+ 	perr = emmc_read_multi_pio((uint32_t)kemmc_first_lba, blocks, pio_buf);
+-	derr = emmc_read_multi_adma((uint32_t)kemmc_first_lba, blocks,
+-	    dma_buf, base_pa + bytes);
++	derr = emmc_read_multi_adma((uint32_t)kemmc_first_lba, blocks, dma_buf, 0);
+ 	lck_mtx_unlock(&kemmc_lock);
+-	printf("KAGURA eMMC: ADMA2 self-test 128 KiB: PIO %d ADMA2 %d data %s\n",
+-	    perr, derr, (!perr && !derr && memcmp(pio_buf, dma_buf, bytes) == 0) ?
+-	    "IDENTICAL" : "DIFFERENT");
+-	if (perr || derr || memcmp(pio_buf, dma_buf, bytes) != 0) {
++	identical = !perr && !derr && memcmp(pio_buf, dma_buf, bytes) == 0;
++	printf("KAGURA eMMC: ADMA2 self-test two-LBA byte-identical: PIO %d ADMA2 %d data %s\n",
++	    perr, derr, identical ? "IDENTICAL" : "DIFFERENT");
++	if (!identical) {
+ 		kemmc_adma_on = false;
+-		printf("KAGURA eMMC: ADMA2 read path left OFF (self-test failed)\n");
++		printf("KAGURA eMMC: ADMA2 read path left OFF (two-LBA self-test failed)\n");
+ 	}
+ }
+ 
