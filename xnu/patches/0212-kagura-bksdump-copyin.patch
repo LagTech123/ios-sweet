@@ -8,18 +8,17 @@
  #include <vm/vm_object.h>
  #include <vm/vm_kern.h>
  
-@@ -2882,6 +2883,10 @@
+@@ -2882,6 +2883,9 @@
  	mach_msg_header_t *hdr;
  	/* 0210: passive SpringBoard 0x2d50 send-result correlation. */
  	static bool kagura_sendres_logged = FALSE;
 +	/* 0212: one-shot copyin byte dump of the executing BKS function page. */
 +	static bool kagura_bksdump_logged = FALSE;
 +	extern arm_saved_state_t *find_user_regs(thread_t);
-+	extern int copyin(user_addr_t, void *, size_t);
  	boolean_t kagura_send_candidate = FALSE;
  	boolean_t kagura_send_track = FALSE;
  	mach_msg_id_t kagura_send_id = 0;
-@@ -3068,6 +3073,33 @@
+@@ -3068,6 +3072,33 @@
  			    (unsigned long long)(uintptr_t)kagura_send_recv_space,
  			    (unsigned long long)(uintptr_t)kagura_send_recv_task,
  			    kagura_send_pre_count, kagura_send_post_count);
