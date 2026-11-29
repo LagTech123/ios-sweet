@@ -1,0 +1,13 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -1103,9 +1103,9 @@
+ 	/* 0203 primary: successful receive only. The header is in the user's
+ 	 * receive buffer; copy 24 bytes (16/8 fallback) and log the REAL
+ 	 * remote/local/id. Idle blocked receives cost no budget. */
+ 	if (kagura_bbd_proc && mr == MACH_MSG_SUCCESS) {
+-		mach_msg_header_t bbdhdr = {};
++		mach_msg_user_header_t bbdhdr = {};
+ 		size_t hlen = sizeof(bbdhdr);
+ 		bool bbd_si;
+ 
+ 		if (copyin(msg_addr, &bbdhdr, hlen) != 0) {
