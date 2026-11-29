@@ -28,13 +28,11 @@
  static bool kemmc_adma_on;
  static uint64_t kemmc_adma_reads, kemmc_adma_bytes;
  /* Wrapper defined after emmc_strategy; declare before its call site there. */
-@@ -270,60 +277,89 @@
- emmc_read_multi_adma(uint32_t lba, uint32_t nsect, uint8_t *dst,
+@@ -271,59 +278,88 @@
      uint64_t dst_pa)
  {
--	uint32_t enable, signal, status;
-+	uint32_t enable, signal, status, int_status;
-+	uint32_t adma_sys_addr, argument, command;
+ 	uint32_t enable, signal, status;
++	uint32_t adma_sys_addr, argument;
  	uint32_t ndesc = 0;
 -	size_t remain = (size_t)nsect * KEMMC_SECTOR;
 -	uint8_t hc;
@@ -80,10 +78,10 @@
 +	block_count = emmc_rd16(SDHCI_BLOCK_COUNT);
 +	transfer_mode = emmc_rd8(SDHCI_TRANSFER_MODE);
 +	argument = emmc_rd32(SDHCI_ARGUMENT);
-+	command = emmc_rd32(SDHCI_COMMAND);
-+	int_status = emmc_rd32(SDHCI_INT_STATUS);
-+	(void)command; /* COMMAND is write-only for issue; never re-issue restore. */
-+	(void)int_status;
++	/* SDHCI COMMAND is 16-bit write-only for issue; do not read/restore it. */
++	/* INT_STATUS readback below uses live controller state */
++	/* no COMMAND restore */
++	/* no INT_STATUS temporary */
 +
  	emmc_wr32(SDHCI_INT_ENABLE, 0x01ff00ffu);
  	emmc_wr32(SDHCI_SIGNAL_ENABLE, 0);
