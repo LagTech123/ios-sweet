@@ -1,0 +1,93 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -1026,6 +1026,8 @@
+ 			kagura_bbd_qid = (qkmsg != IKM_NULL) ?
+ 			    (uint32_t)ikm_header(qkmsg)->msgh_id : 0;
+ 			kagura_bbd_mq_count++;
++			/* 0210: same mqport used by KAGURA BBD MQ; real receive object. */
++			kagura_rcv_port = bqport;
+ 			if (kagura_bbd_qid == 0x2d50)
+ 				kagura_bbd_si_logged = true;
+ 			printf("KAGURA BBD MQ: tid=%llu rcv=0x%x port=0x%llx sync=0x%x msgcount=%u qid=0x%x%s\n",
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -2880,6 +2880,17 @@
+ 	mach_msg_return_t error = MACH_MSG_SUCCESS;
+ 	boolean_t kernel_reply = FALSE;
+ 	mach_msg_header_t *hdr;
++	/* 0210: passive SpringBoard 0x2d50 send-result correlation. */
++	static bool kagura_sendres_logged = FALSE;
++	boolean_t kagura_send_candidate = FALSE;
++	boolean_t kagura_send_track = FALSE;
++	mach_msg_id_t kagura_send_id = 0;
++	ipc_port_t kagura_send_target = IP_NULL;
++	ipc_space_t kagura_send_recv_space = NULL;
++	task_t kagura_send_recv_task = NULL;
++	unsigned int kagura_send_pre_count = 0;
++	extern int proc_selfpid(void);
++	extern void proc_name(int pid, char *buf, int size);
+ 
+ 	/* Check if honor qlimit flag is set on thread. */
+ 	if ((th->options & TH_OPT_HONOR_QLIMIT) == TH_OPT_HONOR_QLIMIT) {
+@@ -2899,6 +2910,9 @@
+ #endif /* IMPORTANCE_INHERITANCE */
+ 
+ 	hdr = ikm_header(kmsg);
++	kagura_send_id = hdr->msgh_id;
++	/* Cheap id test before any proc_name lookup. */
++	kagura_send_candidate = (kagura_send_id == 0x2d50) ? TRUE : FALSE;
+ 	/* don't allow the creation of a circular loop */
+ 	if (hdr->msgh_bits & MACH_MSGH_BITS_CIRCULAR) {
+ 		ipc_kmsg_destroy(kmsg, IPC_KMSG_DESTROY_ALL);
+@@ -2911,6 +2925,17 @@
+ 	port = hdr->msgh_remote_port;
+ 	assert(IP_VALID(port));
+ 	ip_mq_lock(port);
++	/* Capture while locked; never print under ip_mq_lock/is_write_lock. */
++	if (kagura_send_candidate) {
++		kagura_send_target = port;
++		kagura_send_pre_count = (unsigned int)port->ip_messages.imq_msgcount;
++		if (ip_in_a_space(port)) {
++			kagura_send_recv_space = ip_get_receiver(port);
++			if (kagura_send_recv_space != NULL) {
++				kagura_send_recv_task = kagura_send_recv_space->is_task;
++			}
++		}
++	}
+ 
+ 	/*
+ 	 * If the destination has been guarded with a reply context, and the
+@@ -3017,9 +3042,33 @@
+ 		 */
+ 		ipc_special_reply_port_msg_sent(port);
+ 
++		/* 0210: no printing under lock; capture proc only after id test. */
++		if (kagura_send_candidate && !kagura_sendres_logged) {
++			char kpname[32] = {};
++			int kpid = proc_selfpid();
++
++			proc_name(kpid, kpname, (int)sizeof(kpname));
++			kpname[sizeof(kpname) - 1] = 0;
++			kagura_send_track = (strcmp(kpname, "SpringBoard") == 0) ? TRUE : FALSE;
++		}
++
+ 		error = ipc_mqueue_send_locked(&port->ip_messages, kmsg,
+ 		    (mach_msg_option_t)option64, send_timeout);
+ 		/* port unlocked */
++
++		/* kmsg remains valid; print kr + post-send queue after locks drop. */
++		if (kagura_send_track && !kagura_sendres_logged) {
++			unsigned int kagura_send_post_count =
++			    (unsigned int)port->ip_messages.imq_msgcount;
++
++			kagura_sendres_logged = TRUE;
++			printf("KAGURA SENDRES: proc=SpringBoard id=0x%x kr=0x%x obj=0x%llx recv_space=0x%llx recv_task=0x%llx pre=%u post=%u\n",
++			    kagura_send_id, error,
++			    (unsigned long long)(uintptr_t)kagura_send_target,
++			    (unsigned long long)(uintptr_t)kagura_send_recv_space,
++			    (unsigned long long)(uintptr_t)kagura_send_recv_task,
++			    kagura_send_pre_count, kagura_send_post_count);
++		}
+ 	}
+ 
+ #if IMPORTANCE_INHERITANCE
