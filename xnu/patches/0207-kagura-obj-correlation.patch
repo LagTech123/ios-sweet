@@ -1,0 +1,68 @@
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -3814,6 +3814,17 @@
+ 	mach_msg_priority_t     priority,
+ 	mach_msg_option64_t     *option64p)
+ {
++	/* 0207: passive 0x2d50 object correlation; print only after all locks drop. */
++	static int kagura_obj_count;
++	extern int proc_selfpid(void);
++	extern void proc_name(int pid, char *buf, int size);
++	bool kagura_obj_log = FALSE;
++	int kagura_obj_pid = 0;
++	ipc_port_t kagura_obj_dport = IP_NULL;
++	ipc_space_t kagura_obj_send_space = NULL;
++	ipc_space_t kagura_obj_recv_space = NULL;
++	task_t kagura_obj_recv_task = NULL;
++#define KAGURA_OBJ_BUDGET 8
+ 	mach_msg_header_t *msg = ikm_header(kmsg);
+ 	mach_msg_bits_t mbits = msg->msgh_bits & MACH_MSGH_BITS_USER;
+ 	mach_port_name_t dest_name = CAST_MACH_PORT_TO_NAME(msg->msgh_remote_port);
+@@ -4132,6 +4143,25 @@
+ 	reply_type = ipc_object_copyin_type(reply_type);
+ 
+ 	dport = ip_object_to_port(dest_port);
++	/* 0207: destination ipc_port_t is already resolved here.  No
++	 * ipc_entry_lookup() and no printf while holding space or port locks. */
++	if (msg->msgh_id == 0x2d50 && kagura_obj_count < KAGURA_OBJ_BUDGET) {
++		kagura_obj_pid = proc_selfpid();
++		char kpname[32] = {};
++		proc_name(kagura_obj_pid, kpname, sizeof(kpname));
++		kpname[sizeof(kpname) - 1] = 0;
++		if (strcmp(kpname, "SpringBoard") == 0 || strcmp(kpname, "backboardd") == 0) {
++			kagura_obj_dport = dport;
++			kagura_obj_send_space = space;
++			if (ip_in_a_space(dport)) {
++				kagura_obj_recv_space = (ipc_space_t)ptrauth_strip(
++				    *(void **)&dport->ip_receiver,
++				    ptrauth_key_process_independent_data);
++				kagura_obj_recv_task = kagura_obj_recv_space->is_task;
++			}
++			kagura_obj_log = TRUE;
++		}
++	}
+ 	/*
+ 	 *	If the dest port died, or is a kobject AND its receive right belongs to kernel,
+ 	 *  allow copyin of immovable send rights in the message body (port descriptor) to
+@@ -4217,6 +4247,21 @@
+ #endif /* IMPORTANCE_INHERITANCE */
+ 
+ 	/* dport is unlocked */
++
++	/* 0207: no IPC locks are held here. */
++	if (kagura_obj_log && kagura_obj_count < KAGURA_OBJ_BUDGET) {
++		char kproc[32] = {};
++		proc_name(kagura_obj_pid, kproc, sizeof(kproc));
++		kproc[sizeof(kproc) - 1] = 0;
++		kagura_obj_count++;
++		printf("KAGURA OBJ: proc=%s pid=%d tid=%llu id=0x2d50 obj=0x%llx send_space=0x%llx recv_space=0x%llx recv_task=0x%llx\n",
++		    kproc, kagura_obj_pid,
++		    (unsigned long long)thread_tid(current_thread()),
++		    (unsigned long long)(uintptr_t)kagura_obj_dport,
++		    (unsigned long long)(uintptr_t)kagura_obj_send_space,
++		    (unsigned long long)(uintptr_t)kagura_obj_recv_space,
++		    (unsigned long long)(uintptr_t)kagura_obj_recv_task);
++	}
+ 
+ 	if (dest_soright != IP_NULL) {
+ 		ipc_notify_port_deleted(dest_soright, dest_name);
