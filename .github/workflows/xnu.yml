@@ -15,6 +15,10 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      build_uicache:
+        description: also build the uicache LaunchServices tool
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -125,3 +129,25 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+
+  uicache:
+    # Registered via xnu.yml on main; runs only when explicitly requested.
+    if: ${{ inputs.build_uicache == true }}
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          mkdir out
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fobjc-arc -O1 -Wall \
+            -framework Foundation -o out/vince-uicache userland/uicache/vince-uicache.m
+          codesign -f -s - --entitlements userland/uicache/entitlements.plist out/vince-uicache
+          codesign -d --entitlements - out/vince-uicache || true
+          cp userland/uicache/install.py out/
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vince-uicache
+          path: out/
