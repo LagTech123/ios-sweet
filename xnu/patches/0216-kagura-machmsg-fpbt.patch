@@ -1,0 +1,74 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -93,6 +93,7 @@
+ #include <kern/mach_filter.h>
+ 
+ #include <vm/vm_map.h>
++#include <vm/vm_shared_region.h>	/* 0216 */
+ 
+ #include <ipc/port.h>
+ #include <ipc/ipc_types.h>
+@@ -1204,6 +1205,50 @@
+ 	return false;
+ }
+ 
++/* 0216: one-shot bounded FP backtrace for the id=0x2d50 request that
++ * backboardd never services. 0212/0213 could ride on cs_invalid_page, but
++ * after the 0211 root page patch was rolled back that event no longer
++ * happens, so this send hook is the only trigger left. Bounded: one dump
++ * per boot, 6 frames, user addresses only, unslid by the cache slide. */
++extern arm_saved_state_t *find_user_regs(thread_t);
++static bool kagura_fpbt_logged;
++
++static void
++kagura_fpbt_dump(void)
++{
++	thread_t th = current_thread();
++	arm_saved_state_t *ss = find_user_regs(th);
++	uint64_t fp = ss ? (uint64_t)get_saved_state_fp(ss) : 0;
++	uint64_t upc = ss ? (uint64_t)get_saved_state_pc(ss) : 0;
++	uint64_t frames[6] = { 0, 0, 0, 0, 0, 0 };
++	vm_shared_region_t sr = vm_shared_region_get(current_task());
++	uint32_t slide = sr ? sr->sr_slide : 0;
++	int n = 0, b;
++
++	if (sr != NULL) {
++		vm_shared_region_deallocate(sr);
++	}
++	for (b = 0; b < 6 && fp != 0 && (fp & 7) == 0; b++) {
++		uint64_t pair[2];
++
++		if (copyin((user_addr_t)fp, pair, sizeof(pair)) != 0) {
++			break;
++		}
++		frames[n++] = pair[1] - slide;
++		if (pair[0] <= fp) {
++			break;
++		}
++		fp = pair[0];
++	}
++	printf("KAGURA FPBT: tid=%llu slide=0x%x pc=0x%llx nbt=%d\n",
++	    (unsigned long long)thread_tid(th), slide,
++	    upc ? (unsigned long long)(upc - slide) : 0ULL, n);
++	printf("KAGURA FPBT BT: 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
++	    (unsigned long long)frames[0], (unsigned long long)frames[1],
++	    (unsigned long long)frames[2], (unsigned long long)frames[3],
++	    (unsigned long long)frames[4], (unsigned long long)frames[5]);
++}
++
+ static void
+ kagura_machmsg_trace(user_addr_t msg_addr, uint32_t msgh_bits,
+     uint32_t send_size, uint32_t remote, uint32_t local, uint32_t msgh_id,
+@@ -1291,6 +1336,12 @@
+ 	    proc, (unsigned long long)thread_tid(current_thread()), msgh_bits,
+ 	    send_size, remote, local, msgh_id,
+ 	    (is_bbd && msgh_id == 0x2d50) ? " SCREENINFO" : "");
++	/* 0216: SpringBoard's own 0x2d50 send is the one that stalls; dump
++	 * its user stack once so the real sender can be symbolized. */
++	if (is_sb && msgh_id == 0x2d50 && !kagura_fpbt_logged) {
++		kagura_fpbt_logged = true;
++		kagura_fpbt_dump();
++	}
+ 
+ 	for (i = 0; i < len; ) {
+ 		if (buf[i] < 0x20 || buf[i] >= 0x7f) {
