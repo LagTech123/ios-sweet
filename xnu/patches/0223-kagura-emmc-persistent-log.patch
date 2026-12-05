@@ -1,0 +1,126 @@
+--- a/bsd/dev/kagura_emmc.c
++++ b/bsd/dev/kagura_emmc.c
+@@ -20,6 +20,7 @@
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
++#include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
+@@ -157,6 +158,19 @@
+ #define RESET_CMD               0x02u
+ #define RESET_DATA              0x04u
+ static uint8_t kemmc_bounce[KEMMC_SECTOR];
++/* 0223: persistent console log on eMMC userdata (port of 0047's UFS writer).
++ * p54-relative LBA 46,500,000 is inside the HFS-free tail of userdata and was
++ * verified all-zero on device; the 0222 payload starts at 46,563,000. */
++#define KAGURA_SLOG_LBA         46500000u
++#define KAGURA_SLOG_SECTORS     (8u + 4096u)   /* 4096-byte header area + 4 MiB ring */
++#define KAGURA_SLOG_RING_SECTS  4096u
++extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++extern uint64_t sweet_log_position(void);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern int hz;
++static int kagura_slog_chan;
++static uint8_t kagura_slog_buf[KEMMC_SECTOR];
+ static dev_t kemmc_bdev;
+ static bool kemmc_ready;
+ static bool kemmc_writable;
+@@ -986,6 +1000,87 @@
+ 	    emmc_rd8(SDHCI_HOST_CONTROL));
+ }
+ 
++/*
++ * 0223: flush the SWEETLOG ring to a fixed area of userdata. 0047 already
++ * fills sweet_log_ring[] from _cnputs() on every console byte; only the UFS
++ * writer is missing here. Keep the 0047 on-disk layout (32-byte header then
++ * the ring at byte 4096) so tools/sweet-log.py reads it unchanged.
++ */
++struct kagura_slog_header {
++	char magic[8];
++	uint32_t version, size;
++	uint64_t total, seq;
++};
++
++static void
++kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t base = kemmc_first_lba + KAGURA_SLOG_LBA;
++	uint64_t flushed = 0, seq = 0;
++
++	printf("KAGURA SLOG: console log to userdata LBA %llu (%u KiB ring)\n",
++	    (unsigned long long)base, KAGURA_SLOG_RING_SECTS * KEMMC_SECTOR / 1024);
++	for (;;) {
++		(void)tsleep(&kagura_slog_chan, PZERO, "kaguraslog", hz);
++		uint64_t total = sweet_log_position();
++		if (total == flushed) {
++			continue;
++		}
++		uint64_t pos = (total - flushed >= KAGURA_SLOG_RING_SECTS * KEMMC_SECTOR) ?
++		    total - KAGURA_SLOG_RING_SECTS * KEMMC_SECTOR : flushed;
++		int error = 0;
++
++		lck_mtx_lock(&kemmc_lock);
++		while (pos < total && !error) {
++			uint32_t off = (uint32_t)(pos % (KAGURA_SLOG_RING_SECTS * KEMMC_SECTOR));
++			uint32_t sec = off / KEMMC_SECTOR;
++			uint32_t n = sweet_log_copy(&pos, (char *)kagura_slog_buf,
++			    KEMMC_SECTOR);
++			if (n == 0) {
++				break;
++			}
++			error = emmc_write_sector((uint32_t)(base + 8 + sec),
++			    kagura_slog_buf);
++		}
++		if (!error) {
++			struct kagura_slog_header h = {
++				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
++				.version = 1,
++				.size = KAGURA_SLOG_RING_SECTS * KEMMC_SECTOR,
++				.total = total,
++				.seq = ++seq,
++			};
++			bzero(kagura_slog_buf, KEMMC_SECTOR);
++			memcpy(kagura_slog_buf, &h, sizeof(h));
++			error = emmc_write_sector((uint32_t)base, kagura_slog_buf);
++		}
++		lck_mtx_unlock(&kemmc_lock);
++		if (error) {
++			printf("KAGURA SLOG: write failed (%d), stopping\n", error);
++			return;
++		}
++		flushed = total;
++	}
++}
++
++static void
++kagura_slog_start(void)
++{
++	uint32_t on = 1;
++	thread_t thread;
++
++	(void)PE_parse_boot_argn("sweetlog", &on, sizeof(on));
++	if (!on || !kemmc_writable || strcmp(kemmc_partition_name, "userdata")) {
++		return;
++	}
++	if (KAGURA_SLOG_LBA + KAGURA_SLOG_SECTORS >= 46563000u) {
++		return;  /* never touch the payload */
++	}
++	if (kernel_thread_start(kagura_slog_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ static int
+ emmc_map_host(void)
+ {
+@@ -1333,6 +1428,7 @@
+ 			/* 0133: the sweet UFS path starts the sampler; kagura never did. */
+ 			extern void sweet_sample_start(void);
+ 			sweet_sample_start();
++			kagura_slog_start();
+ 		}
+ 	}
+ 	*dev = kemmc_bdev;
