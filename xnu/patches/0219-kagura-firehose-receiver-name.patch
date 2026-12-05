@@ -1,0 +1,25 @@
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -4261,5 +4261,22 @@
+ 		    (unsigned long long)(uintptr_t)kagura_obj_recv_space,
+ 		    (unsigned long long)(uintptr_t)kagura_obj_recv_task);
+ 	}
++
++	/* 0219: name the process that owns the receive right on the 0x2d50
++	 * destination port. 0207 printed only the task pointer, so every log so
++	 * far can show "nobody answers" but not who should answer. task_pid()
++	 * and proc_name() are plain reads and no IPC locks are held here. */
++	if (kagura_obj_log && kagura_obj_recv_task != NULL) {
++		extern int task_pid(task_t);
++		char rcomm[32] = {};
++		int rpid = task_pid(kagura_obj_recv_task);
++
++		if (rpid > 0) {
++			proc_name(rpid, rcomm, sizeof(rcomm));
++			rcomm[sizeof(rcomm) - 1] = 0;
++		}
++		printf("KAGURA OBJ RECV: id=0x2d50 recv_pid=%d recv_comm=%s\n",
++		    rpid, rcomm);
++	}
+ 
+ 	if (dest_soright != IP_NULL) {
