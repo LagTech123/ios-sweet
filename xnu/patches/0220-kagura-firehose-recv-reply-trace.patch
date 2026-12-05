@@ -1,0 +1,51 @@
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -6428,6 +6428,25 @@
+ {
+ 	mach_msg_return_t mr;
+ 
+ 	ikm_validate_sig(kmsg);
+ 
++	/* 0220: passive - did the id=0x2d50 firehose request ever reach a
++	 * receiver, and who was it? ipc_kmsg_copyout() runs with nothing
++	 * locked (see its own header comment), so printing here is safe. */
++	if (ikm_header(kmsg)->msgh_id == 0x2d50) {
++		extern int task_pid(task_t);
++		extern void proc_name(int pid, char *buf, int size);
++		char rcomm[32] = {};
++		int rpid = 0;
++
++		if (space != NULL && space->is_task != NULL) {
++			rpid = task_pid(space->is_task);
++			if (rpid > 0) {
++				proc_name(rpid, rcomm, sizeof(rcomm));
++				rcomm[sizeof(rcomm) - 1] = 0;
++			}
++		}
++		printf("KAGURA RCV: id=0x2d50 recv_pid=%d recv_comm=%s\n", rpid, rcomm);
++	}
++
+ 	mr = ipc_kmsg_copyout_header(kmsg, space, option);
+@@ -4254,5 +4273,22 @@
+ 		    rpid, rcomm);
+ 	}
+ 
++	/* 0220: MIG replies carry msgh_id + 100, so a reply to 0x2d50 is
++	 * 0x2db4. If this never prints, logd never answered at all; if it
++	 * does, the reply is sent and lost after that. */
++	if (msg->msgh_id == 0x2db4) {
++		static int kagura_reply_count;
++
++		if (kagura_reply_count < 8) {
++			char scomm[32] = {};
++			int spid = proc_selfpid();
++
++			kagura_reply_count++;
++			proc_name(spid, scomm, sizeof(scomm));
++			scomm[sizeof(scomm) - 1] = 0;
++			printf("KAGURA REPLY: id=0x2db4 proc=%s pid=%d\n", scomm, spid);
++		}
++	}
++
+ 	if (dest_soright != IP_NULL) {
+ 		ipc_notify_port_deleted(dest_soright, dest_name);
