@@ -1,33 +1,39 @@
 --- a/bsd/kern/kern_cs.c
 +++ b/bsd/kern/kern_cs.c
-@@ -282,16 +282,30 @@ cs_invalid_page(addr64_t vaddr, boolean_t *cs_killed)
- 	/* CS_HARD means fail the mapping operation so the process stays valid. */
- 	if (flags & CS_HARD) {
+@@ -284,6 +284,28 @@
  		retval = 1;
  		proc_csflags_update(p, flags);
  	} else {
 +#if defined(SWEET)
 +		/*
 +		 * SWEET: this port patches pages of the signed dyld shared cache
-+		 * in the root image (LaunchServices seeding waits, BKS), so their
-+		 * hashes no longer match the code directory. The page is allowed
-+		 * either way; clearing CS_VALID would additionally demote the
-+		 * process from platform binary, and SpringBoard aborts when
-+		 * SBStaticInitializer sees a status without
++		 * in the root image (BKS screen info), so their hashes no longer
++		 * match the code directory. The page is allowed either way, but
++		 * clearing CS_VALID additionally demotes the process out of
++		 * platform-binary status, and SpringBoard aborts when
++		 * SBStaticInitializer reads a csops status without
 +		 * CS_VALID|CS_PLATFORM_BINARY. Keep the process valid.
 +		 */
-+		verbose = 0;
++		{
++			static int kagura_kept_valid = 0;
++			if ((flags & CS_VALID) && kagura_kept_valid < 4) {
++				kagura_kept_valid++;
++				printf("KAGURA CS: allowed page 0x%llx, "
++				    "keeping CS_VALID p=%d[%s]\n",
++				    (unsigned long long)vaddr,
++				    proc_getpid(p), p->p_comm);
++			}
++		}
 +		proc_csflags_update(p, flags);
 +#else
  		if (flags & CS_VALID) {
  			flags &= ~CS_VALID;
  			cs_procs_invalidated++;
- 			verbose = 1;
- 			proc_csflags_update(p, flags);
- 			cs_process_invalidated(NULL);
+@@ -293,6 +315,7 @@
  		} else {
  			proc_csflags_update(p, flags);
  		}
 +#endif
  	}
  	proc_unlock(p);
+ 
