@@ -1,0 +1,33 @@
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -282,16 +282,30 @@ cs_invalid_page(addr64_t vaddr, boolean_t *cs_killed)
+ 	/* CS_HARD means fail the mapping operation so the process stays valid. */
+ 	if (flags & CS_HARD) {
+ 		retval = 1;
+ 		proc_csflags_update(p, flags);
+ 	} else {
++#if defined(SWEET)
++		/*
++		 * SWEET: this port patches pages of the signed dyld shared cache
++		 * in the root image (LaunchServices seeding waits, BKS), so their
++		 * hashes no longer match the code directory. The page is allowed
++		 * either way; clearing CS_VALID would additionally demote the
++		 * process from platform binary, and SpringBoard aborts when
++		 * SBStaticInitializer sees a status without
++		 * CS_VALID|CS_PLATFORM_BINARY. Keep the process valid.
++		 */
++		verbose = 0;
++		proc_csflags_update(p, flags);
++#else
+ 		if (flags & CS_VALID) {
+ 			flags &= ~CS_VALID;
+ 			cs_procs_invalidated++;
+ 			verbose = 1;
+ 			proc_csflags_update(p, flags);
+ 			cs_process_invalidated(NULL);
+ 		} else {
+ 			proc_csflags_update(p, flags);
+ 		}
++#endif
+ 	}
+ 	proc_unlock(p);
