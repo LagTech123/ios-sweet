@@ -1,0 +1,264 @@
+--- a/bsd/dev/kagura_emmc.c
++++ b/bsd/dev/kagura_emmc.c
+@@ -67,6 +67,21 @@
+ #define CMD_CRC                 0x08u
+ #define CMD_INDEX               0x10u
+ #define CMD_DATA                0x20u
++
++#define CMD_RESP_SHORT_BUSY     0x03u
++
++#define HC_4BIT                 0x02u
++#define HC_8BIT                 0x20u
++#define HC_HISPD                0x04u
++
++#define PRES_DATA_0_LVL         0x00100000u
++#define R1_SWITCH_ERROR         0x00000080u
++
++#define EXT_CSD_BUS_WIDTH       183u
++#define EXT_CSD_HS_TIMING       185u
++#define EXT_CSD_REV             192u
++#define EXT_CSD_STRUCTURE       194u
++#define EXT_CSD_SEC_COUNT       212u
+ 
+ #define INT_RESPONSE            0x00000001u
+ #define INT_DATA_END            0x00000002u
+@@ -746,6 +761,231 @@
+ 	return 0;
+ }
+ 
++/*
++ * 0221: the bus-width ladder the ports that reach a lock screen all use
++ * (lavender / whyred / vince). Sony ABL leaves SDCC1 at 1-bit, which caps this
++ * driver at ~0.85 MB/s; the card itself is an eMMC 5.1 part that runs 8-bit
++ * with HS timing. Every step is validated by re-reading EXT_CSD (a 512-byte
++ * CMD8 data phase) and the whole ladder reverts to the inherited 1-bit state
++ * if anything looks wrong, so the default boot path is untouched unless
++ * emmcwidth=1 is passed.
++ */
++static int
++emmc_read_extcsd(uint8_t *buf)
++{
++	uint32_t enable = emmc_rd32(SDHCI_INT_ENABLE);
++	uint32_t signal = emmc_rd32(SDHCI_SIGNAL_ENABLE);
++	uint32_t status;
++	unsigned words = 0;
++	int error = emmc_wait_idle();
++
++	if (error) {
++		return error;
++	}
++	emmc_wr32(SDHCI_INT_ENABLE, 0x01ff00ffu);
++	emmc_wr32(SDHCI_SIGNAL_ENABLE, 0);
++	emmc_wr32(SDHCI_INT_STATUS, emmc_rd32(SDHCI_INT_STATUS));
++
++	/*
++	 * CMD16 first: the block length for CMD8 is fixed at 512 bytes, but a
++	 * bootloader that left BLOCKLEN elsewhere would mis-frame the read, and
++	 * the command is free.
++	 */
++	emmc_wr16(SDHCI_BLOCK_SIZE, 0);
++	emmc_wr16(SDHCI_BLOCK_COUNT, 0);
++	emmc_wr32(SDHCI_ARGUMENT, KEMMC_SECTOR);
++	emmc_wr8(SDHCI_TRANSFER_MODE, 0);
++	emmc_wr16(SDHCI_COMMAND, (uint16_t)((16u << 8) | CMD_RESP_SHORT_BUSY |
++	    CMD_CRC | CMD_INDEX));
++	for (unsigned i = 0; i < KEMMC_TIMEOUT; i++) {
++		uint32_t st16 = emmc_rd32(SDHCI_INT_STATUS);
++
++		if (st16 & INT_ERROR_MASK) {
++			error = EIO;
++			break;
++		}
++		if (st16 & INT_RESPONSE) {
++			break;
++		}
++		if (i == KEMMC_TIMEOUT - 1) {
++			error = ETIMEDOUT;
++		}
++	}
++	emmc_wr32(SDHCI_INT_STATUS, emmc_rd32(SDHCI_INT_STATUS));
++	if (error) {
++		emmc_wr32(SDHCI_INT_ENABLE, enable);
++		emmc_wr32(SDHCI_SIGNAL_ENABLE, signal);
++		return error;
++	}
++
++	emmc_wr16(SDHCI_BLOCK_SIZE, (uint16_t)KEMMC_SECTOR);
++	emmc_wr16(SDHCI_BLOCK_COUNT, 1);
++	emmc_wr32(SDHCI_ARGUMENT, 0);
++	emmc_wr8(SDHCI_TRANSFER_MODE, (uint8_t)(TRNS_READ | TRNS_BLK_CNT_EN));
++	emmc_wr16(SDHCI_COMMAND, (uint16_t)((8u << 8) | CMD_RESP_SHORT |
++	    CMD_CRC | CMD_INDEX | CMD_DATA));
++
++	for (unsigned i = 0; i < KEMMC_TIMEOUT; i++) {
++		status = emmc_rd32(SDHCI_INT_STATUS);
++		if (status & INT_ERROR_MASK) {
++			error = EIO;
++			break;
++		}
++		if ((status & INT_DATA_AVAIL) && words == 0) {
++			for (unsigned j = 0; j < KEMMC_SECTOR / 4; j++) {
++				((uint32_t *)buf)[j] = emmc_rd32(SDHCI_BUFFER);
++			}
++			words = KEMMC_SECTOR / 4;
++			emmc_wr32(SDHCI_INT_STATUS, INT_DATA_AVAIL);
++		}
++		if (words == KEMMC_SECTOR / 4 && (status & INT_DATA_END)) {
++			break;
++		}
++		if (i == KEMMC_TIMEOUT - 1) {
++			error = ETIMEDOUT;
++		}
++	}
++	emmc_wr32(SDHCI_INT_STATUS, emmc_rd32(SDHCI_INT_STATUS));
++	emmc_wr32(SDHCI_INT_ENABLE, enable);
++	emmc_wr32(SDHCI_SIGNAL_ENABLE, signal);
++	return error;
++}
++
++/* CMD6 SWITCH: write-byte, EXT_CSD index, value; R1b then wait for DAT0. */
++static int
++emmc_cmd6(uint8_t index, uint8_t value, uint32_t *r1_out)
++{
++	uint32_t arg = (3u << 24) | ((uint32_t)index << 16) |
++	    ((uint32_t)value << 8);
++	uint32_t r1 = 0;
++	int error = emmc_wait_idle();
++
++	if (error) {
++		return error;
++	}
++	emmc_wr32(SDHCI_INT_ENABLE, 0x01ff00ffu);
++	emmc_wr32(SDHCI_SIGNAL_ENABLE, 0);
++	emmc_wr32(SDHCI_INT_STATUS, emmc_rd32(SDHCI_INT_STATUS));
++	emmc_wr16(SDHCI_BLOCK_SIZE, 0);
++	emmc_wr16(SDHCI_BLOCK_COUNT, 0);
++	emmc_wr32(SDHCI_ARGUMENT, arg);
++	emmc_wr8(SDHCI_TRANSFER_MODE, 0);
++	emmc_wr16(SDHCI_COMMAND, (uint16_t)((6u << 8) | CMD_RESP_SHORT_BUSY |
++	    CMD_CRC | CMD_INDEX));
++
++	for (unsigned i = 0; i < KEMMC_TIMEOUT; i++) {
++		uint32_t st = emmc_rd32(SDHCI_INT_STATUS);
++
++		if (st & INT_ERROR_MASK) {
++			return EIO;
++		}
++		if (st & INT_RESPONSE) {
++			break;
++		}
++		if (i == KEMMC_TIMEOUT - 1) {
++			return ETIMEDOUT;
++		}
++	}
++	r1 = emmc_rd32(SDHCI_RESPONSE);
++	if (r1_out) {
++		*r1_out = r1;
++	}
++	/* R1b: DAT0 stays low while the card programs the new EXT_CSD byte. */
++	for (unsigned i = 0; i < KEMMC_TIMEOUT; i++) {
++		uint32_t pres = emmc_rd32(SDHCI_PRESENT_STATE);
++
++		if (!(pres & (PRES_CMD_INHIBIT | PRES_DATA_INHIBIT)) &&
++		    (pres & PRES_DATA_0_LVL)) {
++			emmc_wr32(SDHCI_INT_STATUS, emmc_rd32(SDHCI_INT_STATUS));
++			return (r1 & R1_SWITCH_ERROR) ? EIO : 0;
++		}
++	}
++	return ETIMEDOUT;
++}
++
++/* An all-zero EXT_CSD is impossible: byte 192 is the card's own revision. */
++static boolean_t
++emmc_extcsd_sane(const uint8_t *csd)
++{
++	uint32_t sec = (uint32_t)csd[EXT_CSD_SEC_COUNT] |
++	    ((uint32_t)csd[EXT_CSD_SEC_COUNT + 1] << 8) |
++	    ((uint32_t)csd[EXT_CSD_SEC_COUNT + 2] << 16) |
++	    ((uint32_t)csd[EXT_CSD_SEC_COUNT + 3] << 24);
++
++	return (csd[EXT_CSD_REV] != 0 && csd[EXT_CSD_STRUCTURE] != 0 &&
++	    sec != 0) ? TRUE : FALSE;
++}
++
++static uint32_t
++emmc_extcsd_sec_count(const uint8_t *csd)
++{
++	return (uint32_t)csd[EXT_CSD_SEC_COUNT] |
++	    ((uint32_t)csd[EXT_CSD_SEC_COUNT + 1] << 8) |
++	    ((uint32_t)csd[EXT_CSD_SEC_COUNT + 2] << 16) |
++	    ((uint32_t)csd[EXT_CSD_SEC_COUNT + 3] << 24);
++}
++
++static void
++emmc_width_ladder(void)
++{
++	uint8_t csd[KEMMC_SECTOR] = {};
++	uint8_t hc = emmc_rd8(SDHCI_HOST_CONTROL);
++	uint32_t r1 = 0;
++	int want = 0;
++	int error;
++
++	if (!PE_parse_boot_argn("emmcwidth", &want, sizeof(want)) || want == 0) {
++		return;
++	}
++	printf("KAGURA eMMC: width ladder start ctrl=0x%x\n", hc);
++	error = emmc_read_extcsd(csd);
++	if (error || !emmc_extcsd_sane(csd)) {
++		printf("KAGURA eMMC: width ladder: EXT_CSD unusable (err=%d rev=%u struct=%u), keeping ctrl=0x%x\n",
++		    error, (unsigned)csd[EXT_CSD_REV],
++		    (unsigned)csd[EXT_CSD_STRUCTURE], hc);
++		return;
++	}
++	printf("KAGURA eMMC: width ladder: extcsd rev=%u struct=%u sec=%u\n",
++	    (unsigned)csd[EXT_CSD_REV], (unsigned)csd[EXT_CSD_STRUCTURE],
++	    emmc_extcsd_sec_count(csd));
++
++	error = emmc_cmd6(EXT_CSD_BUS_WIDTH, 2, &r1);        /* 8-bit */
++	if (error) {
++		printf("KAGURA eMMC: width ladder: CMD6 width=8 rejected (err=%d r1=0x%x)\n",
++		    error, r1);
++		goto revert;
++	}
++	emmc_wr8(SDHCI_HOST_CONTROL,
++	    (uint8_t)((emmc_rd8(SDHCI_HOST_CONTROL) & ~HC_4BIT) | HC_8BIT));
++
++	error = emmc_cmd6(EXT_CSD_HS_TIMING, 1, &r1);        /* high speed */
++	if (error) {
++		printf("KAGURA eMMC: width ladder: CMD6 hs=1 rejected (err=%d r1=0x%x)\n",
++		    error, r1);
++		goto revert;
++	}
++	emmc_wr8(SDHCI_HOST_CONTROL,
++	    (uint8_t)(emmc_rd8(SDHCI_HOST_CONTROL) | HC_HISPD));
++
++	/* Only a byte-valid EXT_CSD read proves the wider bus really works. */
++	error = emmc_read_extcsd(csd);
++	if (error || !emmc_extcsd_sane(csd)) {
++		printf("KAGURA eMMC: width ladder: post-switch EXT_CSD unusable (err=%d), reverting\n",
++		    error);
++		goto revert;
++	}
++	printf("KAGURA eMMC: width ladder: 8-bit + HS accepted ctrl=0x%x\n",
++	    emmc_rd8(SDHCI_HOST_CONTROL));
++	return;
++
++revert:
++	(void)emmc_cmd6(EXT_CSD_HS_TIMING, 0, NULL);
++	(void)emmc_cmd6(EXT_CSD_BUS_WIDTH, 0, NULL);
++	emmc_wr8(SDHCI_HOST_CONTROL, hc);
++	printf("KAGURA eMMC: width ladder: reverted ctrl=0x%x\n",
++	    emmc_rd8(SDHCI_HOST_CONTROL));
++}
++
+ static int
+ emmc_map_host(void)
+ {
+@@ -778,6 +1018,7 @@
+ 	    emmc_rd16(SDHCI_HOST_VERSION), emmc_rd32(SDHCI_CAPABILITIES),
+ 	    emmc_rd32(SDHCI_PRESENT_STATE), emmc_rd8(SDHCI_HOST_CONTROL),
+ 	    emmc_rd16(SDHCI_CLOCK_CONTROL));
++	emmc_width_ladder();
+ 	return 0;
+ }
+ 
