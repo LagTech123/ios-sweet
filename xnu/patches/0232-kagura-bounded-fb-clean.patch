@@ -1,0 +1,60 @@
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 9b011af..1027079 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -146,16 +146,6 @@ sweet_early_display_commit(void)
+ 	if (!kagura_display_ready || !kagura_mdp_ctl) {
+ 		return;
+ 	}
+-	/* 0230: publish the pixels. The alias is write-combining and we issue a
+-	 * dsb below, but AppleCLCD::present() cleans its own writes, so if the
+-	 * attributes differ at runtime every glyph stays in the cache and the panel
+-	 * scans out stale memory. Cleaning the console band is cheap and makes the
+-	 * two paths behave the same. */
+-	if (early_fb_va_ok) {
+-		extern void CleanPoC_DcacheRegion_Force(uintptr_t va, size_t len);
+-		CleanPoC_DcacheRegion_Force((uintptr_t)(void *)EARLY_FB,
+-		    (size_t)EARLY_HEIGHT * EARLY_STRIDE * 4u);
+-	}
+ 	/* Exact shim kickoff: CTL0_FLUSH then CTL0_START, no MMIO reads. */
+ 	kagura_mdp_ctl[CTL0_FLUSH_OFF / 4] = CTL_FLUSH_CFG;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -360,6 +350,7 @@ sweet_console_pull(void)
+ 			sweet_log_append(hb, hn > 95 ? 95 : hn);
+ 		}
+ 	}
++	sweet_early_fb_clean(0, PULL_ROWS + 1);
+ 	sweet_early_display_commit();
+ 	/* 0229: silence the push renderer only after this renderer has actually
+ 	 * painted. Previously the flag was set BEFORE the draw and never cleared,
+@@ -407,6 +398,8 @@ sweet_early_fb_putc(char c)
+ 		early_row = (early_row + 1) % EARLY_ROWS;
+ 		sweet_early_clear_row();
+ 		/* 0110: push the completed line to the command-mode panel. */
++		/* 0232: the row that just finished is the one before the cursor. */
++		sweet_early_fb_clean((early_row + EARLY_ROWS - 1) % EARLY_ROWS, 2);
+ 		sweet_early_display_commit();
+ 		if (c == '\n') {
+ 			return;
+@@ -795,6 +788,21 @@ sweet_early_panic(const char *fmt, va_list *args)
+  * maintenance is only attempted on a mapping that can safely take it. */
+ static unsigned int early_fb_va_ok;
+ 
++/* 0232: publish only the rows that changed. commit() is called once per
++ * completed line by the push renderer, so a whole-band clean there cost ~8 MB
++ * of cache maintenance per log line. */
++static void
++sweet_early_fb_clean(unsigned int first_row, unsigned int rows)
++{
++	if (!early_fb_va_ok || rows == 0) {
++		return;
++	}
++	extern void CleanPoC_DcacheRegion_Force(uintptr_t va, size_t len);
++	CleanPoC_DcacheRegion_Force(
++	    (uintptr_t)(void *)&EARLY_FB[first_row * EARLY_CELL_H * EARLY_STRIDE],
++	    (size_t)rows * EARLY_CELL_H * EARLY_STRIDE * 4u);
++}
++
+ void
+ sweet_early_fb_repoint(volatile uint32_t *fb)
+ {
