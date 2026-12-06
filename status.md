@@ -4,6 +4,37 @@ This file holds the long-form bring-up history and the exact device-state rules 
 live in `README.md`. Keep `README.md` short; update this file and
 `D:\xz\XPERIA-PORT-HANDOFF.md` when a milestone is reached.
 
+## Current status (2026-12-06, session 39w) - read this first, everything below is history
+
+- Device: Xperia XZ F8331 (`kagura`). iOS 16.7.16 userland boots to SpringBoard/backboardd; **still no UI**.
+- **Memory is disproved as the blocker.** `ram895-boot2` (committed 894 MiB payload, no device write) ran ~11 min:
+  `vm_page_bootstrap: 54551 free pages` = **852 MiB free**, `PANIC 0`, `CRASH 4` (only `driverkitd[66] sig 9`),
+  `SWEET EXC 2`, **zero** `vm_shared_region_slide_page() offset overflow`, and **zero** UI markers. SpringBoard
+  is in the identical BoardServices synchronous send, `exec SpringBoard` happened once, and its thread count is
+  1-2 in all 39 sampler samples (`backboardd` ~8, `launchd` ~6, `logd` ~4.2, `lsd` ~3.3). `lsd` is **idle**.
+- The 0184 `SBXPC TIMEOUT` marker is an arm-point print, not a failure: `origtmo=0` means the call carried no
+  timeout and 0184 *injects* 300 s. The 0191 outcome print gives **137 `mr=0x0`** vs **15 `mr=0x10004003`**
+  (`MACH_RCV_TIMED_OUT`), i.e. ~153 successful synchronous round-trips in ~11 min = **~4 s each**.
+- The destination is named: SpringBoard's first sync call is `id=0xd4d remote=0x203 local=0x503`, annotated
+  `origexec xpcproxy` - launchd's bootstrap port, asking for a demand launch. `launchd run ' CPX@'` is followed
+  by `exec xpcproxy` **91 times** while SpringBoard waits.
+- **Leading cause: the kernel runs on one core.** `mcache: 1 CPU(s)`; patch 0124 calls `ml_set_max_cpus(1)` from
+  `bsd_init()` because `ml_wait_max_cpus()` otherwise blocks forever on `SweetCPU::startAll()`. Hardware side is
+  already proven (2026-11-18 shim test): PSCI 1.0, `CPU_ON` for MPIDR `0x1`/`0x100`/`0x101` returned 0 and all
+  three reached EL1; GICD `0x09bc0000` (CTLR `0x12`, TYPER `0x7f0473`), GICR `0x09c00000` stride `0x40000` x4.
+- Cross-port check: every ios-sweet-lineage port that reaches lock/home runs 4-8 cores (vince `cpus=8`,
+  m20lte 8, daisy 8). vince patch **0975** (workqueue parallelism never 0) was read and is **not** our bug -
+  our daemons do get 4-8 threads - but its clamp is `num_cpus`, which for us is still 1.
+- **p54 LBA 46,563,000 payload = the 894 MiB build** (MD5 `5c4177653a75c6d811003d8a1531f518`, 33,096 sectors):
+  `phys_base 0xa8000000`, `mem_size 0x37f00000`, ADT `dram-size 0x37e00000`. This is the largest window that
+  does not break the dyld shared-cache slide (1406 MiB did: 1,390 slide overflows, 93 SpringBoard relaunches).
+  Rollback: `D:\xz\cur_payload.bin` (the 495 MiB / `0x1ef00000` payload).
+- Staged, never written: `D:\xz\payload_hibank.bin` (upper bank, 1514 MiB) - deprioritised, RAM is not the lever.
+- p54 LBA 0 root image: `ios16-root-0171-uicache.img` (16 GiB, both LaunchServices patch bytes `d2`).
+- `shim_kagura/fb-dump.img` is retired: every capture, including the 2026-11-26 "panic" raw, is 100% black
+  (`fb_dump_init.c` writes zeros and marks success even when the `fb0` read fails).
+- Authoritative status block: `D:\xz\XPERIA-PORT-HANDOFF.md`.
+
 ## Current device state (last verified 2026-11-24)
 
 - Phone in TWRP (`adb devices` → `recovery`).

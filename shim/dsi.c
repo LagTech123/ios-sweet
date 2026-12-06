@@ -1,133 +1,98 @@
 /*
- * Minimal bare-metal DSI bring-up for kagura (MSM8996 / DSI 6G + 14nm PHY).
+ * Bare-metal DSI bring-up for kagura (MSM8996 / DSI 6G + 14nm PHY).
  *
- * The bootloader leaves the panel powered but the DSI link disabled; the Sony
- * logo is only the panel's retained GRAM image.  This file starts the 14nm
- * PLL/PHY, sends the DT panel-on command sequence, then pushes a full frame
- * straight through the DSI command DMA (no MDP pipeline needed).
+ * REWRITTEN 2026-11-19 after auditing the hardware-proven Sony Xperia XZs
+ * (keyaki, same MSM8996 / same 14nm DSI PHY / same 1080x1920 command-mode
+ * panel) port at https://github.com/lechaukha12/xnu-xzs.
+ *
+ * THE BUG THIS FIXES
+ * ------------------
+ * The previous version took its register offsets from mainline
+ * drivers/gpu/drm/msm/registers/display/dsi.xml, which is shifted by -4
+ * against the real MSM8996 DSI map.  CTRL/STATUS/TRIG/DMA/CLK writes all
+ * landed on the register before the intended one, so the controller was
+ * never actually programmed: CTRL was written to the read-only HW_VERSION
+ * register, and "STATUS0" was really reading CTRL (0x1f5, the value the
+ * bootloader had left there).  Verified map (downstream msm-3.18):
+ *
+ *   HW_VERSION 0x000  CTRL 0x004  STATUS 0x008  FIFO_STATUS 0x00c
+ *   CMD_DMA_CTRL 0x03c  DMA_CMD_OFFSET 0x048  DMA_CMD_LEN 0x04c
+ *   ACK_ERR_STATUS 0x068  TRIG_CTRL 0x084  SW_TRIGGER 0x090
+ *   LANE_STATUS 0x0a8  LANE_CTRL 0x0ac  TIMEOUT_STATUS 0x0c0
+ *   PHY_RESET 0x12c  INT_CTRL 0x110  SOFT_RESET 0x118  CLK_CTRL 0x11c
+ *   CLK_STATUS 0x120
+ *
+ * Two transmit paths:
+ *   - commands: CPU-loaded Test Pattern Generator DMA FIFO (no memory DMA,
+ *     therefore no MDSS SMMU dependency at all);
+ *   - pixels:   command-DMA from physical memory (SMMU is bypassed, sCR0
+ *     bit 0 clear / bit 1 set = global bypass).
  */
 #include <stdint.h>
 #include "dsi.h"
 #include "plog.h"
 
-#define MMCC_BASE	0x008c0000UL
 #define DSI_BASE	0x00994000UL
 #define PHY_CMN		0x00994400UL
-#define PHY_LN		0x00994500UL
 #define PHY_PLL		0x00994800UL
+#define MMCC_BASE	0x008c0000UL
 
-/* MMCC byte0 RCG: source 1 = dsi0pllbyte, /2 via pre_div=1 */
-#define MMCC_BYTE0_CFG	(MMCC_BASE + 0x2120)
-#define MMCC_BYTE0_CMD	(MMCC_BASE + 0x2124)
-#define BYTE0_SRC_DSI0	(1U << 8)
-#define BYTE0_DIV_2	1U
+/* ---- DSI controller registers (downstream msm-3.18 msm8996 map) ---- */
+#define DSI_HW_VERSION		0x000
+#define DSI_CTRL		0x004
+#define DSI_STATUS		0x008
+#define DSI_FIFO_STATUS		0x00c
+#define DSI_CMD_DMA_CTRL	0x03c
+#define DSI_DMA_CMD_OFFSET	0x048
+#define DSI_DMA_CMD_LENGTH	0x04c
+#define DSI_DMA_FIFO_CTRL	0x050
+#define DSI_ACK_ERR_STATUS	0x068
+#define DSI_TRIG_CTRL		0x084
+#define DSI_CMD_MDP_CTRL	0x040	/* command-mode MDP stream */
+#define DSI_CMD_DCS_CTRL	0x044
+#define DSI_STREAM0_CTRL	0x058
+#define DSI_STREAM0_TOTAL	0x05c
+#define DSI_CMD_MDP_CTRL2	0x1b8
+#define DSI_SW_TRIGGER		0x090
+#define DSI_LANE_STATUS		0x0a8
+#define DSI_LANE_CTRL		0x0ac
+#define DSI_TIMEOUT_STATUS	0x0c0
+#define DSI_PHY_RESET		0x12c
+#define DSI_INT_CTRL		0x110
+#define DSI_SOFT_RESET		0x118
+#define DSI_CLK_CTRL		0x11c
+#define DSI_CLK_STATUS		0x120
+#define DSI_TPG_CTRL		0x15c
+#define DSI_TPG_DMA_INIT	0x17c
+#define DSI_TPG_FIFO_RESET	0x1ec
 
-/* DSI controller registers (dsi.xml.h) */
-#define DSI_CTRL		0x000
-#define DSI_STATUS0		0x004
-#define DSI_FIFO_STATUS		0x008
-#define DSI_CMD_CFG0		0x03c
-#define DSI_CMD_CFG1		0x040
-#define DSI_CMD_DMA_CTRL	0x038
-#define DSI_DMA_BASE		0x044
-#define DSI_DMA_LEN		0x048
-#define DSI_TRIG_CTRL		0x080
-#define DSI_LANE_CTRL		0x0a8
-#define DSI_RESET		0x114
-#define DSI_CLK_CTRL		0x118
-#define DSI_CLK_STATUS		0x11c
-#define DSI_PHY_RESET		0x128
-#define DSI_TRIG_DMA		0x08c
+/* CMD_MODE_DMA_CTRL bits */
+#define DMA_CTRL_LOW_POWER	(1U << 26)
+#define DMA_CTRL_EMBEDDED	(1U << 28)
 
-#define CTRL_ENABLE		0x00000001U
-#define CTRL_CMD_MODE_EN	0x00000004U
-#define CTRL_LANES		0x000000f0U
-#define CTRL_CLK_EN		0x00000100U
-#define CTRL_ECC_CHECK		0x00100000U
-#define CTRL_CRC_CHECK		0x01000000U
-#define CLK_CTRL_ALL		0x0000023fU	/* + FORCE_ON_DYN_AHBM_HCLK */
-#define DMA_BUSY		0x00000002U
-#define CMD_DMA_LOW_POWER	0x04000000U
-#define CMD_DMA_FROM_FB		0x10000000U
+/* CTRL bits (value the Sony bootloader leaves in place: 0x1f5) */
+#define CTRL_GOOD		0x000001f5U	/* en|cmd|lane0-3|clk */
+#define CLK_CTRL_GOOD		0x0000023fU	/* all branch clocks requested */
 
-/* 14nm PHY common registers */
-#define CMN_CLK_CFG1		0x14
-#define CMN_GLBL_TEST_CTRL	0x18
-#define CMN_CTRL_0		0x1c
-#define CMN_CTRL_1		0x20
-#define CMN_PLL_CNTRL		0x48
-#define CMN_LDO_CNTRL		0x4c
+/* INT_CTRL */
+#define INT_DMA_DONE		(1U << 0)	/* W1C */
+#define INT_DMA_DONE_MASK	(1U << 1)
 
-/* 14nm PLL registers (PHY_PLL base) */
-#define PLL_IE_TRIM		0x000
-#define PLL_IP_TRIM		0x004
-#define PLL_IPTAT_TRIM		0x010
-#define PLL_CLKBUFLR_EN		0x01c
-#define PLL_SYSCLK_EN_RESET	0x028
-#define PLL_RESETSM_CNTRL	0x02c
-#define PLL_RESETSM_CNTRL2	0x030
-#define PLL_RESETSM_CNTRL5	0x03c
-#define PLL_KVCO_DIV_REF1	0x040
-#define PLL_KVCO_DIV_REF2	0x044
-#define PLL_VREF_CFG1		0x05c
-#define PLL_VCO_DIV_REF1	0x06c
-#define PLL_VCO_DIV_REF2	0x070
-#define PLL_VCO_COUNT1		0x074
-#define PLL_VCO_COUNT2		0x078
-#define PLL_KVCO_COUNT1		0x048
-#define PLL_KVCO_COUNT2		0x04c
-#define PLL_PLLLOCK_CMP1	0x07c
-#define PLL_PLLLOCK_CMP2	0x080
-#define PLL_PLLLOCK_CMP3	0x084
-#define PLL_PLLLOCK_CMP_EN	0x088
-#define PLL_DEC_START		0x090
-#define PLL_DIV_FRAC_START1	0x0b4
-#define PLL_DIV_FRAC_START2	0x0b8
-#define PLL_DIV_FRAC_START3	0x0bc
-#define PLL_TXCLK_EN		0x0c0
-#define PLL_CRCTRL		0x0c4
-#define PLL_RESET_SM_READY_STATUS 0x0cc
-#define PLL_MISC1		0x0e8
-#define PLL_CP_SET_CUR		0x0f0
-#define PLL_ICPMSET		0x0f4
-#define PLL_ICPCSET		0x0f8
-#define PLL_ICP_SET		0x0fc
-#define PLL_LPF1		0x100
-#define PLL_LPF2_POSTDIV	0x104
+/* DSI data types */
+#define DT_GENERIC_LONG		0x29
+#define DT_DCS_LONG		0x39
 
-/* Link / PLL parameters.  1080x1920@60, 24bpp, 4 lanes, blanking from DT. */
-#define H_TOTAL	1152U
-#define V_TOTAL	2163U
-#define FPS	60U
-#define BPP	24U
-#define LANES	4U
-#define BITRATE (((uint64_t)H_TOTAL * V_TOTAL * FPS * BPP) / LANES)
-#define VCO_RATE (BITRATE * 2U)	/* CMN_CLK_CFG1 selects the /2 path */
-#define REF_RATE 19200000ULL
+#define PKT_MAX			40000U
+static uint8_t pktbuf[PKT_MAX + 8] __attribute__((aligned(64)));
 
-/* D-PHY timings, computed at runtime by msm_dsi_dphy_timing_calc_v2(). */
-struct dphy_timing {
-	uint32_t clk_zero, clk_trail, clk_prepare, hs_exit;
-	uint32_t hs_zero, hs_prepare, hs_trail, hs_rqst;
-	uint32_t ta_go, ta_sure, ta_get;
-	uint32_t clk_pre, clk_post, clk_pre_inc_by_2;
-	uint32_t hs_rqst_ckln, hs_prep_dly, hs_prep_dly_ckln;
-	uint32_t hs_halfbyte_en, hs_halfbyte_en_ckln;
-};
+/* ---- helpers ---- */
 
-static struct dphy_timing tm;
-
-/* DMA packet buffer.  One long packet at a time keeps this small. */
-#define PKT_MAX 65536U
-static uint8_t pktbuf[PKT_MAX + 8] __attribute__((aligned(8)));
-
-/* ---- small helpers ---- */
-
-static inline void wr8(uintptr_t a, uint8_t v) { *(volatile uint8_t *)a = v; }
-static inline uint8_t rd8(uintptr_t a) { return *(volatile uint8_t *)a; }
+static inline void wr8(uintptr_t a, uint8_t v)  { *(volatile uint8_t *)a = v; }
+static inline uint8_t rd8(uintptr_t a)          { return *(volatile uint8_t *)a; }
 static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
-static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *)a; }
+static inline uint32_t rd32(uintptr_t a)        { return *(volatile uint32_t *)a; }
 static inline void dsb(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+static inline void isb(void) { __asm__ volatile("isb" ::: "memory"); }
 
 static uint64_t ticks(void)
 {
@@ -150,7 +115,7 @@ static void udelay(unsigned us)
 		;
 }
 
-static void mdelay(unsigned ms) { udelay(ms * 1000); }
+static void mdelay(unsigned ms) { udelay(ms * 1000U); }
 
 static void stage(const char *s)
 {
@@ -160,324 +125,233 @@ static void stage(const char *s)
 	plog_commit();
 }
 
-/* ---- D-PHY timing calculation (mainline msm_dsi_dphy_timing_calc_v2) ---- */
+/* ---- PHY + PLL + clock write table --------------------------------------
+ *
+ * 68 writes, byte-for-byte the sequence verified on physical MSM8996
+ * silicon by the XZs port (xzs_d8m3_data.h).  Same SoC family, same 14nm
+ * DSI PHY, same panel timing (bitrate 715609344, dec_start 0x5d,
+ * div_frac 0x710cb - all confirmed equal to our own computed values).
+ */
+struct dsi_wr {
+	uint32_t addr;
+	uint32_t val;
+};
 
-static int32_t sdiv_up(int32_t n, int32_t d)
+static const struct dsi_wr phy_table[] = {
+	{ 0x00994564u, 0x0000001du },	/* data lane 0 LDO bias */
+	{ 0x009945e4u, 0x0000001du },	/* data lane 1 LDO bias */
+	{ 0x00994664u, 0x0000001du },	/* data lane 2 LDO bias */
+	{ 0x009946e4u, 0x0000001du },	/* data lane 3 LDO bias */
+	{ 0x00994764u, 0x0000001du },	/* clock lane LDO bias */
+	{ 0x0099412cu, 0x00000001u },	/* assert PHY soft reset */
+	{ 0x0099412cu, 0x00000000u },	/* deassert PHY soft reset */
+	{ 0x0099444cu, 0x0000001cu },	/* PHY CMN LDO control */
+	{ 0x00994448u, 0x00000000u },	/* clear ext clk override */
+	{ 0x00994800u, 0x00000004u },	/* sysclk enable & reset */
+	{ 0x00994804u, 0x00000004u },	/* enable Tx clock channels */
+	{ 0x00994810u, 0x00000007u },	/* reset SM control 3 */
+	{ 0x00994828u, 0x00000000u },	/* reset SM counter initial */
+	{ 0x0099482cu, 0x00000030u },	/* PLL backup control */
+	{ 0x00994830u, 0x00000020u },	/* kvco divider ref 1 */
+	{ 0x0099483cu, 0x00000005u },	/* lock cmp low / kvco ref 2 */
+	{ 0x00994840u, 0x0000005fu },	/* lock cmp high / kvco div ref 1 */
+	{ 0x00994844u, 0x00000000u },	/* lock cmp upper / kvco div ref 2 */
+	{ 0x00994848u, 0x0000003cu },	/* kvco count 1 */
+	{ 0x0099484cu, 0x00000000u },	/* kvco count 2 */
+	{ 0x0099486cu, 0x0000005fu },	/* VCO divider ref 1 */
+	{ 0x00994870u, 0x00000000u },	/* VCO divider ref 2 */
+	{ 0x00994874u, 0x00000081u },	/* VCO count 1 (0x381) */
+	{ 0x00994878u, 0x00000003u },	/* VCO count 2 */
+	{ 0x0099487cu, 0x00000058u },	/* lock cmp byte 0 (0x958) */
+	{ 0x00994880u, 0x00000009u },	/* lock cmp byte 1 */
+	{ 0x00994884u, 0x00000000u },	/* lock cmp byte 2 */
+	{ 0x00994888u, 0x00000002u },	/* PLL lock cmp config */
+	{ 0x00994890u, 0x0000005du },	/* integer decimation start (93) */
+	{ 0x00994894u, 0x00000000u },	/* SSC disable */
+	{ 0x00994898u, 0x00000000u },	/* SSC adj period 1 */
+	{ 0x0099489cu, 0x00000000u },	/* SSC adj period 2 */
+	{ 0x009948a0u, 0x00000000u },	/* SSC period 1 */
+	{ 0x009948a4u, 0x00000000u },	/* SSC period 2 */
+	{ 0x009948a8u, 0x00000000u },	/* SSC step size 1 */
+	{ 0x009948acu, 0x00000000u },	/* SSC step size 2 */
+	{ 0x009948b4u, 0x000000cbu },	/* frac start byte 0 (0x710cb) */
+	{ 0x009948b8u, 0x00000010u },	/* frac start byte 1 */
+	{ 0x009948bcu, 0x00000007u },	/* frac start byte 2 */
+	{ 0x009948c0u, 0x00000001u },	/* calibration config 4 */
+	{ 0x009948c4u, 0x00000012u },	/* calibration config 5 */
+	{ 0x009948e8u, 0x00000010u },	/* calibration config 6 */
+	{ 0x009948f0u, 0x00000009u },	/* calibration config 7 */
+	{ 0x009948f4u, 0x00000000u },	/* calibration config 8 */
+	{ 0x009948f8u, 0x00000000u },	/* calibration config 9 */
+	{ 0x009948fcu, 0x00000024u },	/* calibration config 10 */
+	{ 0x00994900u, 0x0000001bu },	/* calibration config 11 */
+	{ 0x00994904u, 0x00000003u },	/* efuse config 1 */
+	{ 0x00994410u, 0x00000032u },	/* CMN_CLK_CFG0 n2div=3 n1div=2 */
+	{ 0x00994414u, 0x00000001u },	/* PHY common control 1 */
+	{ 0x0099441cu, 0x000000ffu },	/* PHY common control 2 */
+	{ 0x00994420u, 0x00000000u },	/* PHY common control 3 */
+	{ 0x0099485cu, 0x00000010u },	/* common PLL output buffer enable */
+	{ 0x00994448u, 0x00000001u },	/* PLL clock generation kick */
+	{ 0x008c2124u, 0x00000100u },	/* byte0 RCG <- DSI0 PLL byte */
+	{ 0x008c2120u, 0x00000001u },	/* byte0 RCG update */
+	{ 0x008c233cu, 0x00000001u },	/* enable mdss_byte0_clk */
+	{ 0x008c2004u, 0x00000100u },	/* pclk0 RCG <- DSI0 PLL pixel */
+	{ 0x008c2000u, 0x00000001u },	/* pclk0 RCG update */
+	{ 0x008c2314u, 0x00000001u },	/* enable mdss_pclk0_clk */
+	{ 0x008c2164u, 0x00000000u },	/* esc0 RCG <- XO */
+	{ 0x008c2160u, 0x00000001u },	/* esc0 RCG update */
+	{ 0x008c2344u, 0x00000001u },	/* enable mdss_esc0_clk */
+	{ 0x00994440u, 0x000006ffu },	/* data lane 0 drive strength */
+	{ 0x009944c0u, 0x000006ffu },	/* data lane 1 drive strength */
+	{ 0x00994540u, 0x000006ffu },	/* data lane 2 drive strength */
+	{ 0x009945c0u, 0x000006ffu },	/* data lane 3 drive strength */
+	{ 0x00994640u, 0x000000ffu },	/* clock lane drive strength */
+};
+
+/* Program an MMCC root-generator: CFG then CMD update, poll for completion. */
+static int rcg_update(uint32_t cmd_addr, uint32_t cfg_addr, uint32_t cfg)
 {
-	return n >= 0 ? (n + d - 1) / d : (n - d + 1) / d;
-}
+	uint64_t end;
 
-static int32_t div_up_u(uint32_t n, uint32_t d) { return (int32_t)((n + d - 1) / d); }
-
-static int32_t linear_inter(int32_t tmax, int32_t tmin, int32_t pct,
-			    int32_t min_result, int even)
-{
-	int32_t v = sdiv_up((tmax - tmin) * pct, 100) + tmin;
-	if (even && (v & 1))
-		return v > min_result + 1 ? v - 1 : min_result;
-	return v > min_result ? v : min_result;
-}
-
-static int calc_timing(uint32_t bit_rate, uint32_t esc_rate)
-{
-	const int32_t coeff = 1000;
-	int32_t ui, ui_x8, tmin, tmax, temp;
-	int32_t val, val_ckln, pd, pd_ckln;
-
-	if (!bit_rate || !esc_rate)
-		return -1;
-	tm.hs_halfbyte_en = 0;
-	tm.hs_halfbyte_en_ckln = 0;
-	tm.hs_prep_dly_ckln = (bit_rate > 100000000U) ? 0 : 3;
-	tm.hs_prep_dly = (bit_rate > 120000000U) ? 0 : 1;
-	pd_ckln = tm.hs_prep_dly_ckln;
-	pd = tm.hs_prep_dly;
-	val = (pd << 1);
-	val_ckln = (pd_ckln << 1);
-
-	/* ui in 1/1000 ns, multiply by 1e6 ns/ms and divide by kbps */
-	ui = (int32_t)((1000000ULL * coeff * 1000000ULL) / bit_rate);
-	ui_x8 = ui << 3;
-
-	tmin = sdiv_up(38 * coeff - val_ckln * ui, ui_x8);
-	if (tmin < 0) tmin = 0;
-	tmax = (95 * coeff - val_ckln * ui) / ui_x8;
-	if (tmax < 0) tmax = 0;
-	tm.clk_prepare = (uint32_t)linear_inter(tmax, tmin, 50, 0, 0);
-
-	temp = 300 * coeff - ((int32_t)tm.clk_prepare * 8 + val_ckln) * ui;
-	tmin = sdiv_up(temp - 11 * ui, ui_x8) - 3;
-	tmax = tmin > 255 ? 511 : 255;
-	tm.clk_zero = (uint32_t)linear_inter(tmax, tmin, 2, 0, 0);
-
-	tmin = div_up_u(60U * coeff + 3U * (uint32_t)ui, (uint32_t)ui_x8);
-	temp = 105 * coeff + 12 * ui - 20 * coeff;
-	tmax = (temp + 3 * ui) / ui_x8;
-	tm.clk_trail = (uint32_t)linear_inter(tmax, tmin, 30, 0, 0);
-
-	tmin = sdiv_up(40 * coeff + 4 * ui - val * ui, ui_x8);
-	if (tmin < 0) tmin = 0;
-	tmax = (85 * coeff + 6 * ui - val * ui) / ui_x8;
-	if (tmax < 0) tmax = 0;
-	tm.hs_prepare = (uint32_t)linear_inter(tmax, tmin, 50, 0, 0);
-
-	temp = 145 * coeff + 10 * ui -
-	       ((int32_t)tm.hs_prepare * 8 + val) * ui;
-	tmin = sdiv_up(temp - 11 * ui, ui_x8) - 3;
-	tmax = 255;
-	tm.hs_zero = (uint32_t)linear_inter(tmax, tmin, 10, 0, 0);
-
-	tmin = div_up_u(60U * coeff + 7U * (uint32_t)ui, (uint32_t)ui_x8);
-	temp = 105 * coeff + 12 * ui - 20 * coeff;
-	tmax = (temp + 3 * ui) / ui_x8;
-	tm.hs_trail = (uint32_t)linear_inter(tmax, tmin, 30, 0, 0);
-
-	tm.hs_rqst = (uint32_t)sdiv_up(50 * coeff - 8 * ui, ui_x8);
-	tmin = div_up_u(100U * coeff, (uint32_t)ui_x8) - 1;
-	tm.hs_exit = (uint32_t)linear_inter(255, tmin, 10, 0, 0);
-	tm.hs_rqst_ckln = tm.hs_rqst;
-
-	tmin = div_up_u(60U * coeff + 52U * (uint32_t)ui - 43U * (uint32_t)ui,
-			(uint32_t)ui_x8) - 1;
-	tm.clk_post = (uint32_t)linear_inter(63, tmin, 10, 0, 0);
-
-	temp = 8 * ui + ((int32_t)tm.clk_prepare * 8 + val_ckln) * ui;
-	temp += (((int32_t)tm.clk_zero + 3) * 8 + 11 - (pd_ckln << 1)) * ui;
-	tmin = div_up_u((uint32_t)temp, (uint32_t)(8 * ui)) - 1;
-	if (tmin > 63) {
-		tm.clk_pre = (uint32_t)linear_inter(126, tmin, 10, 0, 0) >> 1;
-		tm.clk_pre_inc_by_2 = 1;
-	} else {
-		tm.clk_pre = (uint32_t)linear_inter(63, tmin, 10, 0, 0);
-		tm.clk_pre_inc_by_2 = 0;
+	wr32(cfg_addr, cfg);
+	dsb();
+	wr32(cmd_addr, 1);
+	dsb();
+	end = ticks() + tick_hz() / 100U;	/* 10 ms */
+	while (rd32(cmd_addr) & 1U) {
+		if (ticks() > end)
+			return -1;
 	}
-	tm.ta_go = 3;
-	tm.ta_sure = 0;
-	tm.ta_get = 4;
 	return 0;
 }
 
-/* ---- PLL ---- */
-
-struct pll_conf {
-	uint32_t dec_start, div_frac_start, plllock_cmp, plllock_cnt;
-	uint32_t vco_div_ref, vco_count, kvco_div_ref, kvco_count;
-};
-
-static void pll_calc(uint64_t vco, struct pll_conf *p)
+/* byte0 <- DSI0 PLL byte, pclk0 <- DSI0 PLL pixel, esc0 <- XO.
+ * Must run even when the link looks alive: the bootloader gates these off
+ * when it hands over, and without the byte/DSI clock the DMA can never
+ * drain (STATUS stays DMA_BUSY, CLK_STATUS loses bit 4/5). */
+static void clk_enable(void)
 {
-	uint64_t mult = 1ULL << 20;
-	uint64_t dm = vco * mult / REF_RATE;
-	uint64_t rem = dm % mult;
-	uint64_t cmp;
+	int err = 0;
 
-	p->dec_start = (uint32_t)(dm / mult);
-	p->div_frac_start = (uint32_t)rem;
-	p->plllock_cnt = 1;
-	cmp = 256 * dm / mult;
-	p->plllock_cmp = (uint32_t)(cmp / 10);
-
-	p->vco_div_ref = (uint32_t)((REF_RATE * 5 / 1000000) & 0x3ff) - 2;
-	p->vco_count = (uint32_t)(vco / 1000000 * 5 / 10);
-	p->kvco_div_ref = (uint32_t)((REF_RATE * 5 / 1000000) & 0x3ff) - 1;
-	{
-		uint32_t slop;
-		if (vco > 1300000000ULL && vco <= 1800000000ULL) slop = 600;
-		else if (vco > 1800000000ULL && vco < 2300000000ULL) slop = 400;
-		else slop = 280;
-		p->kvco_count = slop * 2 / 100 * 5;
-	}
+	err |= rcg_update(0x008c2120u, 0x008c2124u, 0x00000100u);
+	wr32(0x008c233cu, 1);
+	dsb();
+	err |= rcg_update(0x008c2000u, 0x008c2004u, 0x00000100u);
+	wr32(0x008c2314u, 1);
+	dsb();
+	err |= rcg_update(0x008c2160u, 0x008c2164u, 0x00000000u);
+	wr32(0x008c2344u, 1);
+	dsb();
+	udelay(200);
+	plog_hex("clk rcg err", (uint64_t)(unsigned)err);
+	plog_hex("byte0 cbcr", rd32(0x008c233cu));
+	plog_hex("pclk0 cbcr", rd32(0x008c2314u));
+	plog_hex("esc0 cbcr", rd32(0x008c2344u));
+	plog_hex("CLK_STATUS post clk", rd32(DSI_BASE + DSI_CLK_STATUS));
+	plog_commit();
 }
 
-static void pll_program(const struct pll_conf *p)
+static int apply_phy_table(void)
 {
-	uintptr_t b = PHY_PLL, c = PHY_CMN;
-
-	wr8(c + CMN_LDO_CNTRL, 0x3c);
-	wr8(b + PLL_SYSCLK_EN_RESET, 0);
-	wr8(b + PLL_TXCLK_EN, 1);
-	wr8(b + PLL_RESETSM_CNTRL, 48);
-	wr8(b + PLL_RESETSM_CNTRL2, 4 << 3);
-	wr8(b + PLL_RESETSM_CNTRL5, 5);
-	wr8(b + PLL_VCO_DIV_REF1, p->vco_div_ref & 0xff);
-	wr8(b + PLL_VCO_DIV_REF2, (p->vco_div_ref >> 8) & 3);
-	wr8(b + PLL_KVCO_DIV_REF1, p->kvco_div_ref & 0xff);
-	wr8(b + PLL_KVCO_DIV_REF2, (p->kvco_div_ref >> 8) & 3);
-	wr8(b + PLL_MISC1, 16);
-	wr8(b + PLL_IE_TRIM, 4);
-	wr8(b + PLL_IP_TRIM, 4);
-	wr8(b + PLL_CP_SET_CUR, (1 << 3) | 1);
-	wr8(b + PLL_ICPCSET, 0);
-	wr8(b + PLL_ICPMSET, 0);
-	wr8(b + PLL_ICP_SET, (4 << 3) | 4);
-	wr8(b + PLL_LPF1, (1 << 4) | 11);
-	wr8(b + PLL_IPTAT_TRIM, 7);
-	wr8(b + PLL_CRCTRL, (1 << 4) | 2);
-
-	/* PLL software reset */
-	wr8(c + CMN_PLL_CNTRL, 0);
-	wr8(c + CMN_CTRL_1, 0x20);
+	for (unsigned i = 0; i < sizeof(phy_table) / sizeof(phy_table[0]); i++)
+		wr32(phy_table[i].addr, phy_table[i].val);
 	dsb();
-	udelay(10);
-	wr8(c + CMN_CTRL_1, 0);
-	dsb();
-
-	wr8(c + CMN_CLK_CFG1, 1);	/* use the /2 path */
-	wr8(c + CMN_CTRL_0, 0xff);
-
-	wr8(b + PLL_DEC_START, p->dec_start);
-	wr8(b + PLL_DIV_FRAC_START1, p->div_frac_start & 0xff);
-	wr8(b + PLL_DIV_FRAC_START2, (p->div_frac_start >> 8) & 0xff);
-	wr8(b + PLL_DIV_FRAC_START3, (p->div_frac_start >> 16) & 0xf);
-	wr8(b + PLL_PLLLOCK_CMP1, p->plllock_cmp & 0xff);
-	wr8(b + PLL_PLLLOCK_CMP2, (p->plllock_cmp >> 8) & 0xff);
-	wr8(b + PLL_PLLLOCK_CMP3, (p->plllock_cmp >> 16) & 3);
-	wr8(b + PLL_PLLLOCK_CMP_EN, (p->plllock_cnt << 1));
-	wr8(b + PLL_VCO_COUNT1, p->vco_count & 0xff);
-	wr8(b + PLL_VCO_COUNT2, (p->vco_count >> 8) & 0xff);
-	wr8(b + PLL_KVCO_COUNT1, p->kvco_count & 0xff);
-	wr8(b + PLL_KVCO_COUNT2, (p->kvco_count >> 8) & 3);
-	wr8(b + PLL_LPF2_POSTDIV, 3);	/* postdiv /1 */
-	dsb();
+	return 0;
 }
 
-static int pll_start(void)
-{
-	uintptr_t b = PHY_PLL, c = PHY_CMN;
-	int i;
-	uint8_t v;
-
-	wr8(b + PLL_VREF_CFG1, 0x10);
-	wr8(c + CMN_PLL_CNTRL, 1);
-	dsb();
-	for (i = 0; i < 15; i++) {
-		v = rd8(b + PLL_RESET_SM_READY_STATUS);
-		if (v & 0x20) break;
-		udelay(1000);
-	}
-	if (!(v & 0x20)) { plog_hex("PLL lock timeout raw", v); return -1; }
-	for (i = 0; i < 15; i++) {
-		v = rd8(b + PLL_RESET_SM_READY_STATUS);
-		if (v & 0x01) break;
-		udelay(1000);
-	}
-	plog_hex("PLL status", v);
-	return (v & 0x01) ? 0 : -1;
-}
-
-/* ---- PHY ---- */
-
-static void lane_timing(unsigned lane)
-{
-	uintptr_t l = PHY_LN + lane * 0x80;
-	unsigned ck = (lane == 4);
-
-	wr8(l + 0x18, tm.hs_exit);
-	wr8(l + 0x1c, ck ? tm.clk_zero : tm.hs_zero);
-	wr8(l + 0x20, ck ? tm.clk_prepare : tm.hs_prepare);
-	wr8(l + 0x24, ck ? tm.clk_trail : tm.hs_trail);
-	wr8(l + 0x28, ck ? tm.hs_rqst_ckln : tm.hs_rqst);
-	wr8(l + 0x00, (ck ? tm.hs_prep_dly_ckln : tm.hs_prep_dly) << 1);
-	wr8(l + 0x04, 0);
-	wr8(l + 0x2c, (tm.ta_go << 4) | tm.ta_sure);
-	wr8(l + 0x30, tm.ta_get);
-	wr8(l + 0x34, 0xa0);
-}
-
-static void phy_enable(void)
-{
-	uintptr_t c = PHY_CMN, l = PHY_LN;
-	unsigned i;
-
-	wr8(c + CMN_LDO_CNTRL, 0x1c);	/* standalone PHY */
-	wr8(c + CMN_GLBL_TEST_CTRL, 1);
-	for (i = 0; i < 5; i++) {
-		uintptr_t ln = l + i * 0x80;
-		wr8(ln + 0x64, 0x1d);
-		wr8(ln + 0x38, 0xff);
-		wr8(ln + 0x3c, i == 4 ? 0x00 : 0x06);
-		wr8(ln + 0x0c, i == 4 ? 0x8f : 0x0f);
-		wr8(ln + 0x08, 0x10);
-		wr8(ln + 0x10, 0);
-		wr8(ln + 0x14, 0x88);
-		lane_timing(i);
-	}
-	wr8(c + CMN_PLL_CNTRL, 0);
-	dsb();
-	wr8(c + CMN_CTRL_1, 0x80);
-	dsb();
-	udelay(100);
-	wr8(c + CMN_CTRL_1, 0);
-	wr8(c + CMN_GLBL_TEST_CTRL, rd8(c + CMN_GLBL_TEST_CTRL) & ~4U);
-	wr8(PHY_PLL + PLL_CLKBUFLR_EN, 1);
-	wr8(c + CMN_CTRL_0, 0xff);
-	dsb();
-}
-
-/* ---- DSI packet helpers ----
- *
- * MSM's CMD_DMA engine does not consume raw MIPI DSI wire packets.  It takes
- * a 4-byte MSM descriptor followed by the payload, and the DSI controller
- * generates ECC/CRC itself (see mainline dsi_cmd_dma_add()):
- *
- *   [0] word count low
- *   [1] word count high
- *   [2] data type (with virtual channel)
- *   [3] BIT(7) = last packet, BIT(6) = long packet, BIT(5) = read
- *   [4..] payload (DCS long writes include the command byte here)
- *   padding to a 4-byte boundary with 0xff
+/* ---- packet encoding ----------------------------------------------------
+ * MSM CMD-DMA descriptor: [0..1] word count, [2] data type,
+ * [3] bit7 last | bit6 long, [4..] payload, padded to 4 bytes with 0xff.
  */
-static unsigned make_packet(uint8_t dt, const uint8_t *payload, unsigned len)
+static unsigned make_packet(uint8_t dt, const uint8_t *p, unsigned len)
 {
-	unsigned total, pad;
-	if (len > PKT_MAX - 4) len = PKT_MAX - 4;
+	unsigned total, pad, i;
+
+	if (len > PKT_MAX - 4)
+		len = PKT_MAX - 4;
 	pktbuf[0] = len & 0xffU;
 	pktbuf[1] = (len >> 8) & 0xffU;
-	pktbuf[2] = dt;
-	pktbuf[3] = 0x80U | 0x40U;	/* last, long packet */
-	if (payload != pktbuf + 4)
-		for (unsigned i = 0; i < len; i++)
-			pktbuf[4 + i] = payload[i];
+	pktbuf[2] = dt & 0x3fU;
+	pktbuf[3] = 0xc0U;	/* last | long */
+	if (p != pktbuf + 4)
+		for (i = 0; i < len; i++)
+			pktbuf[4 + i] = p[i];
 	total = 4 + len;
 	pad = (-total) & 3U;
-	for (unsigned i = 0; i < pad; i++)
+	for (i = 0; i < pad; i++)
 		pktbuf[total + i] = 0xffU;
 	return total + pad;
 }
 
-static void dma_send(unsigned len, int lp)
+/* ---- command transmit via the TPG DMA FIFO (no memory DMA) ---- */
+/* Load an encoded packet into the TPG FIFO and let the DSI engine shift it
+ * out.  This is the path hardware-proven on this SoC: no memory DMA, no
+ * DMA_CMD_OFFSET, no SMMU involvement. */
+static int tpg_submit(unsigned n)
 {
-	uintptr_t d = DSI_BASE;
-	wr32(d + DSI_CMD_DMA_CTRL, CMD_DMA_FROM_FB | (lp ? CMD_DMA_LOW_POWER : 0));
-	wr32(d + DSI_DMA_BASE, (uint32_t)(uintptr_t)pktbuf);
-	wr32(d + DSI_DMA_LEN, len);
-	dsb();
-	wr32(d + DSI_TRIG_DMA, 1);
-	dsb();
-}
+	unsigned i;
+	uint32_t v;
 
-static int dma_wait(void)
-{
-	uintptr_t d = DSI_BASE;
-	uint64_t end = ticks() + tick_hz();
-	while (ticks() < end) {
-		if (!(rd32(d + DSI_STATUS0) & DMA_BUSY)) return 0;
+	wr32(DSI_BASE + DSI_TRIG_CTRL, rd32(DSI_BASE + DSI_TRIG_CTRL) | 4U);
+	v = rd32(DSI_BASE + DSI_CLK_CTRL);
+	wr32(DSI_BASE + DSI_CLK_CTRL,
+	     v | (1U << 8) | (1U << 9) | (1U << 11) | (1U << 21));
+
+	wr32(DSI_BASE + DSI_TPG_CTRL, 0);
+	wr32(DSI_BASE + DSI_TPG_FIFO_RESET, 1);
+	udelay(5);
+	wr32(DSI_BASE + DSI_TPG_FIFO_RESET, 0);
+	wr32(DSI_BASE + DSI_TPG_CTRL, (1U << 1) | (1U << 2) | (0x3U << 16));
+	for (i = 0; i < n; i += 4) {
+		uint32_t w = (uint32_t)pktbuf[i] |
+			     ((uint32_t)pktbuf[i + 1] << 8) |
+			     ((uint32_t)pktbuf[i + 2] << 16) |
+			     ((uint32_t)pktbuf[i + 3] << 24);
+		wr32(DSI_BASE + DSI_TPG_DMA_INIT, w);
 	}
-	plog_hex("DMA timeout status", rd32(d + DSI_STATUS0));
-	return -1;
-}
+	if (((n / 4) & 1) != 0)
+		wr32(DSI_BASE + DSI_TPG_DMA_INIT, 0);
 
-static int send_cmd(uint8_t dtype, const uint8_t *payload, unsigned len,
-		    unsigned wait_ms, int lp)
-{
-	unsigned n = make_packet(dtype, payload, len);
-	dma_send(n, lp);
-	if (dma_wait()) return -1;
-	if (wait_ms) mdelay(wait_ms);
+	wr32(DSI_BASE + DSI_CMD_DMA_CTRL,
+	     DMA_CTRL_EMBEDDED | DMA_CTRL_LOW_POWER);
+	wr32(DSI_BASE + DSI_DMA_CMD_LENGTH, n & 0x00ffffffU);
+	v = rd32(DSI_BASE + DSI_INT_CTRL);
+	wr32(DSI_BASE + DSI_INT_CTRL, v | INT_DMA_DONE_MASK | INT_DMA_DONE);
+	dsb();
+	isb();
+	wr32(DSI_BASE + DSI_SW_TRIGGER, 1);
+
+	{
+		uint64_t end = ticks() + tick_hz() / 5U;	/* 200 ms */
+		while (!(rd32(DSI_BASE + DSI_INT_CTRL) & INT_DMA_DONE)) {
+			if (ticks() > end) {
+				plog_hex("dma timeout int", rd32(DSI_BASE + DSI_INT_CTRL));
+				plog_hex("dma timeout status", rd32(DSI_BASE + DSI_STATUS));
+				plog_hex("dma timeout clkst", rd32(DSI_BASE + DSI_CLK_STATUS));
+				wr32(DSI_BASE + DSI_ACK_ERR_STATUS, 0xffffffffU);
+				wr32(DSI_BASE + DSI_TIMEOUT_STATUS, 0xffffffffU);
+				return -1;
+			}
+		}
+	}
+	wr32(DSI_BASE + DSI_INT_CTRL, INT_DMA_DONE);	/* W1C */
 	return 0;
 }
 
-/* Panel on-command bytes from the stock DTB (7-byte header + payload). */
+static int send_cmd(uint8_t dtype, const uint8_t *payload, unsigned len,
+		    unsigned wait_ms)
+{
+	unsigned n = make_packet(dtype, payload, len);
+
+	if (tpg_submit(n))
+		return -1;
+	if (wait_ms)
+		mdelay(wait_ms);
+	return 0;
+}
+
+/* Sony kagura / keyaki panel on-command stream from the stock DTB.
+ * dtype, last, vc, ack, post-wait ms, big-endian payload length, payload. */
 static const uint8_t panel_on[] = {
 	0x29,0x01,0,0,0,0,0x02, 0xb0,0x00,
 	0x29,0x01,0,0,0,0,0x02, 0xd6,0x01,
@@ -494,9 +368,7 @@ static const uint8_t panel_on[] = {
 	0x39,0x01,0,0,0x78,0x00,0x01, 0x11,
 };
 
-/* Panel reset line: TLMM GPIO 8, active-low.  REG_BASE=0, REG_SIZE=0x1000,
- * ctl_reg=base+pin*0x1000 (oe_bit 9), io_reg=+4 (out_bit 1).
- * Sequence from the panel DT: somc,pw-on-rst-seq. */
+/* TLMM GPIO 8 = panel reset (active low), Sony somc,pw-on-rst-seq. */
 #define TLMM_BASE	0x01010000UL
 #define GPIO8_CTL	(TLMM_BASE + 8U * 0x1000U)
 #define GPIO8_IO	(GPIO8_CTL + 4U)
@@ -504,19 +376,16 @@ static const uint8_t panel_on[] = {
 static void panel_reset(void)
 {
 	uint32_t v = rd32(GPIO8_CTL);
+
 	stage("panel reset");
-	v |= 1U << 9;			/* output enable */
-	v &= ~(7U << 2);		/* function 0 = gpio */
+	v |= 1U << 9;
+	v &= ~(7U << 2);
 	wr32(GPIO8_CTL, v); dsb();
-	/* Exact Sony DT sequence somc,pw-on-rst-seq =
-	 * <0 10, 1 10, 0 1, 1 10> (value, delay ms). */
 	wr32(GPIO8_IO, 0); dsb(); mdelay(10);
 	wr32(GPIO8_IO, 2); dsb(); mdelay(10);
 	wr32(GPIO8_IO, 0); dsb(); mdelay(1);
 	wr32(GPIO8_IO, 2); dsb(); mdelay(10);
 	plog_hex("GPIO8 ctl", rd32(GPIO8_CTL));
-	plog_hex("GPIO8 io", rd32(GPIO8_IO));
-	plog_commit();
 }
 
 static int panel_init(void)
@@ -524,289 +393,441 @@ static int panel_init(void)
 	const uint8_t *p = panel_on;
 	unsigned left = sizeof(panel_on);
 	unsigned ncmd = 0;
+
 	while (left >= 7) {
-		/* qcom DTB DCS command header (7 bytes):
-		 *   [0] dtype, [1] last, [2] vc, [3] ack,
-		 *   [4] wait-after in ms, [5..6] big-endian payload length.
-		 * The wait is applied AFTER transmission, as in the kernel. */
 		unsigned dtype = p[0];
 		unsigned wait = p[4];
 		unsigned dlen = ((unsigned)p[5] << 8) | p[6];
-		if (dlen == 0 || dlen > left - 7) break;
+
+		if (dlen == 0 || dlen > left - 7)
+			break;
 		plog_hex("cmd meta", ((uint64_t)dtype << 48) |
 			 ((uint64_t)wait << 32) | dlen);
-		if (send_cmd((uint8_t)dtype, p + 7, dlen, wait, 1)) return -1;
+		if (send_cmd((uint8_t)dtype, p + 7, dlen, wait)) {
+			plog_hex("cmd failed at", ncmd);
+			return -1;
+		}
 		ncmd++;
 		p += 7 + dlen;
 		left -= 7 + dlen;
 	}
-	plog_commit();
 	plog_hex("panel cmds sent", ncmd);
 	plog_hex("panel bytes left", left);
 	{
-		/* qcom,mdss-dsi-post-panel-on-command = <0x39010000 0x129>:
-		 * generic long write, payload = DCS display-on (0x29). */
 		static const uint8_t display_on[] = { 0x29 };
-		if (send_cmd(0x39, display_on, 1, 0, 1)) return -1;
+		if (send_cmd(DT_DCS_LONG, display_on, 1, 20))
+			return -1;
 	}
 	stage("panel init done");
 	return 0;
 }
 
-/* Push the splash framebuffer through DSI DMA as DCS memory writes. */
-#define FB_BASE 0x83401000UL
-#define FB_STRIDE 4352U
-#define FB_W 1080U
-#define FB_H 1920U
+/* ---- splash source ------------------------------------------------------ */
+#define FB_BASE		0x83401000UL	/* shim framebuffer, stride-correct rows */
+#define FB_STRIDE	4352U		/* 1080 px * 4 + 32 bytes padding */
 
-static int push_frame(void)
+/* ---- MDSS / MDP5 -------------------------------------------------------
+ * The Xperia XZ and the Xperia XZs are the same MSM8996 with the same
+ * command-mode panel, so every address and value below is copied verbatim
+ * from the hardware-proven XZs port (xnu-xzs, D8-M8).  They are not
+ * derived - do not "correct" one.
+ */
+#define MDP_BASE		0x00900000UL
+#define MDP_DISP_INTF_SEL	(MDP_BASE + 0x1004U)
+#define MDP_INTR_STATUS		(MDP_BASE + 0x1014U)
+#define MDP_INTR_CLEAR		(MDP_BASE + 0x1018U)
+#define CTL0_LAYER_0		(MDP_BASE + 0x2000U)
+#define CTL0_TOP		(MDP_BASE + 0x2014U)
+#define CTL0_FLUSH		(MDP_BASE + 0x2018U)
+#define CTL0_START		(MDP_BASE + 0x201cU)
+#define INTF1_PANEL_FMT		(MDP_BASE + 0x6b890U)
+
+#define RGB0_BASE		(MDP_BASE + 0x15000U)	/* SSPP, not the DMA pipe */
+#define RGB0_SRC_SIZE		(RGB0_BASE + 0x000U)
+#define RGB0_SRC_IMG_SIZE	(RGB0_BASE + 0x004U)
+#define RGB0_SRC_XY		(RGB0_BASE + 0x008U)
+#define RGB0_OUT_SIZE		(RGB0_BASE + 0x00cU)
+#define RGB0_OUT_XY		(RGB0_BASE + 0x010U)
+#define RGB0_SRC0_ADDR		(RGB0_BASE + 0x014U)
+#define RGB0_SRC_YSTRIDE0	(RGB0_BASE + 0x024U)
+#define RGB0_SRC_FORMAT		(RGB0_BASE + 0x030U)
+#define RGB0_SRC_UNPACK		(RGB0_BASE + 0x034U)
+#define RGB0_SRC_OP_MODE	(RGB0_BASE + 0x038U)
+#define RGB0_FETCH_CONFIG	(RGB0_BASE + 0x048U)
+#define RGB0_FIFO_WM0		(RGB0_BASE + 0x050U)
+#define RGB0_FIFO_WM1		(RGB0_BASE + 0x054U)
+#define RGB0_FIFO_WM2		(RGB0_BASE + 0x058U)
+#define RGB0_DANGER_LUT		(RGB0_BASE + 0x060U)
+#define RGB0_SAFE_LUT		(RGB0_BASE + 0x064U)
+#define RGB0_CREQ_LUT		(RGB0_BASE + 0x068U)
+#define RGB0_QOS_CTRL		(RGB0_BASE + 0x06cU)
+#define RGB0_DECIMATION		(RGB0_BASE + 0x070U)
+#define RGB0_PE_C0_LR		(RGB0_BASE + 0x100U)
+#define RGB0_PE_C0_TB		(RGB0_BASE + 0x104U)
+#define RGB0_PE_C0_REQ		(RGB0_BASE + 0x108U)
+#define RGB0_PE_C1C2_LR		(RGB0_BASE + 0x110U)
+#define RGB0_PE_C1C2_TB		(RGB0_BASE + 0x114U)
+#define RGB0_PE_C1C2_REQ	(RGB0_BASE + 0x118U)
+#define RGB0_PE_C3_LR		(RGB0_BASE + 0x120U)
+#define RGB0_PE_C3_TB		(RGB0_BASE + 0x124U)
+#define RGB0_PE_C3_REQ		(RGB0_BASE + 0x128U)
+#define RGB0_EXT_134		(RGB0_BASE + 0x134U)
+#define RGB0_EXT_138		(RGB0_BASE + 0x138U)
+#define RGB0_QSEED2_CFG		(RGB0_BASE + 0x204U)
+#define RGB0_QSEED2_C03X	(RGB0_BASE + 0x210U)
+#define RGB0_QSEED2_C03Y	(RGB0_BASE + 0x214U)
+#define RGB0_QSEED2_C12X	(RGB0_BASE + 0x218U)
+#define RGB0_QSEED2_C12Y	(RGB0_BASE + 0x21cU)
+#define RGB0_CURR_SRC0		(RGB0_BASE + 0x0a4U)	/* readback */
+
+#define LM0_BASE		(MDP_BASE + 0x45000U)
+#define LM0_OP_MODE		(LM0_BASE + 0x000U)
+#define LM0_OUT_SIZE		(LM0_BASE + 0x004U)
+#define LM0_BORDER_COLOR0	(LM0_BASE + 0x008U)
+#define LM0_BORDER_COLOR1	(LM0_BASE + 0x00cU)
+#define LM0_BLEND0_OP		(LM0_BASE + 0x020U)
+#define LM0_BLEND0_ALPHA	(LM0_BASE + 0x024U)
+#define LM0_BLEND1_OP		(LM0_BASE + 0x050U)
+#define LM0_BLEND1_ALPHA	(LM0_BASE + 0x054U)
+#define LM0_BLEND2_OP		(LM0_BASE + 0x080U)
+#define LM0_BLEND2_ALPHA	(LM0_BASE + 0x084U)
+#define LM0_BLEND3_OP		(LM0_BASE + 0x0b0U)
+#define LM0_BLEND3_ALPHA	(LM0_BASE + 0x0b4U)
+
+#define PP0_BASE		(MDP_BASE + 0x71000U)
+#define PP0_TEAR_CHECK_EN	(PP0_BASE + 0x000U)
+#define PP0_SYNC_CFG_VSYNC	(PP0_BASE + 0x004U)
+#define PP0_SYNC_CFG_HGHT	(PP0_BASE + 0x008U)
+#define PP0_SYNC_WRCOUNT	(PP0_BASE + 0x00cU)
+#define PP0_VSYNC_INIT_VAL	(PP0_BASE + 0x010U)
+#define PP0_SYNC_THRESH		(PP0_BASE + 0x018U)
+#define PP0_START_POS		(PP0_BASE + 0x01cU)
+#define PP0_RD_PTR_IRQ		(PP0_BASE + 0x020U)
+#define PP0_WR_PTR_IRQ		(PP0_BASE + 0x024U)
+#define PP0_AUTOREFRESH		(PP0_BASE + 0x030U)
+
+/* CTL / interrupt bits */
+#define PP0_DONE_INTR		(1U << 8)	/* PP_0_DONE, W1C */
+#define CTL_FLUSH_CFG		0x00020048U	/* CTL_TOP | LM0 | RGB0 */
+#define CTL_START_GO		0x00000001U
+#define PP0_AUTOREFRESH_ON	0x80000001U
+
+/* ---- MDP5 scanout of the splash framebuffer -----------------------------
+ *
+ * Register values taken from the hardware-proven Xperia XZs port
+ * (xnu-xzs: D8-M8 dry-run STEP 01..22 plus the RGB0 / LM0 / PP0 blocks),
+ * same MSM8996 MDSS.  Command-mode panel, so the path is
+ *   RGB0 (SSPP) -> LM0 -> INTF1 -> DSI0 CMD-MDP -> panel GRAM
+ * The panel then refreshes itself from its own GRAM; no DSI DMA of pixels.
+ */
+struct mdp_reg {
+	uintptr_t addr;
+	uint32_t val;
+};
+
+/* Written in this exact order before the kickoff. */
+static const struct mdp_reg mdp_cfg[] = {
+	{ MDP_DISP_INTF_SEL, 0x00000100U },	/* route INTF1 */
+
+	/* RGB0 source pipe: 1080x1920, stride 0x1100 = 4352 */
+	{ RGB0_SRC_SIZE,            0x07800438U },
+	{ RGB0_SRC_IMG_SIZE,        0x07800438U },
+	{ RGB0_SRC_XY,              0x00000000U },
+	{ RGB0_OUT_SIZE,            0x07800438U },
+	{ RGB0_OUT_XY,              0x00000000U },
+	{ RGB0_SRC0_ADDR,           FB_BASE },
+	{ RGB0_SRC_YSTRIDE0,        0x00001100U },
+	{ RGB0_SRC_FORMAT,          0x000236ffU },
+	{ RGB0_SRC_UNPACK,          0x03010002U },
+	{ RGB0_SRC_OP_MODE,         0x80000000U },
+	{ RGB0_FETCH_CONFIG,        0x00080087U },
+	{ RGB0_FIFO_WM0,            0x0000ffffU },
+	{ RGB0_FIFO_WM1,            0x0000ffffU },
+	{ RGB0_FIFO_WM2,            0x0000ffffU },
+	{ RGB0_DANGER_LUT,          0x0000ffffU },
+	{ RGB0_SAFE_LUT,            0x0000fff0U },
+	{ RGB0_CREQ_LUT,            0x00112233U },
+	{ RGB0_QOS_CTRL,            0x00000001U },
+	{ RGB0_DECIMATION,          0x00000000U },
+	{ RGB0_PE_C0_LR,            0x00000000U },
+	{ RGB0_PE_C0_TB,            0x00000000U },
+	{ RGB0_PE_C0_REQ,           0x07800438U },
+	{ RGB0_PE_C1C2_LR,          0x00000000U },
+	{ RGB0_PE_C1C2_TB,          0x00000000U },
+	{ RGB0_PE_C1C2_REQ,         0x07800438U },
+	{ RGB0_PE_C3_LR,            0x00000000U },
+	{ RGB0_PE_C3_TB,            0x00000000U },
+	{ RGB0_PE_C3_REQ,           0x07800438U },
+	{ RGB0_EXT_134,             0x00000009U },
+	{ RGB0_EXT_138,             0x80000000U },
+	{ RGB0_QSEED2_CFG,          0x00000000U },
+	{ RGB0_QSEED2_C03X,         0x00200000U },
+	{ RGB0_QSEED2_C03Y,         0x00200000U },
+	{ RGB0_QSEED2_C12X,         0x00200000U },
+	{ RGB0_QSEED2_C12Y,         0x00200000U },
+
+	/* LM0: single layer, no blending */
+	{ LM0_OP_MODE,              0x00000000U },
+	{ LM0_OUT_SIZE,             0x07800438U },
+	{ LM0_BORDER_COLOR0,        0x00000000U },
+	{ LM0_BORDER_COLOR1,        0x00000000U },
+	{ LM0_BLEND0_OP,            0x00000100U },
+	{ LM0_BLEND0_ALPHA,         0x000000ffU },
+	{ LM0_BLEND1_OP,            0x00000100U },
+	{ LM0_BLEND1_ALPHA,         0x000000ffU },
+	{ LM0_BLEND2_OP,            0x00000100U },
+	{ LM0_BLEND2_ALPHA,         0x000000ffU },
+	{ LM0_BLEND3_OP,            0x00000100U },
+	{ LM0_BLEND3_ALPHA,         0x000000ffU },
+
+	/* PP0: internal vsync timing, so no external TE is needed */
+	{ PP0_TEAR_CHECK_EN,        0x00000000U },
+	{ PP0_SYNC_CFG_VSYNC,       0x00180093U },
+	{ PP0_SYNC_CFG_HGHT,        0x0000fff0U },
+	{ PP0_VSYNC_INIT_VAL,       0x00000780U },
+	{ PP0_START_POS,            0x00000780U },
+	{ PP0_RD_PTR_IRQ,           0x00000781U },
+	{ PP0_SYNC_THRESH,          0x00040004U },
+	{ PP0_SYNC_WRCOUNT,         0x00000785U },
+	{ PP0_WR_PTR_IRQ,           0x00000000U },
+	{ PP0_TEAR_CHECK_EN,        0x00000001U },
+
+	/* DSI0: command-mode MDP stream, pixels come from the pipe above */
+	{ DSI_BASE + DSI_CMD_MDP_CTRL,  0x00000008U },
+	{ DSI_BASE + DSI_CMD_DCS_CTRL,  0x00013c2cU },
+	{ DSI_BASE + DSI_CMD_MDP_CTRL2,  0x00010006U },
+	{ DSI_BASE + DSI_STREAM0_CTRL,  0x0ca90039U },
+	{ DSI_BASE + DSI_STREAM0_TOTAL,  0x07800438U },
+	{ DSI_BASE + DSI_TRIG_CTRL,  0x80000004U },
+
+	/* CTL0: layer 0 -> LM0, LM0 -> INTF1 */
+	{ INTF1_PANEL_FMT,          0x0000213fU },
+	{ CTL0_LAYER_0,             0x00000200U },
+	{ CTL0_TOP,                 0x00020020U },
+};
+
+static void mdp_write_all(const struct mdp_reg *t, unsigned n)
 {
-	static const uint8_t col[] = { 0x2a,0,0,0x04,0x37 };
-	static const uint8_t page[] = { 0x2b,0,0,0x07,0x7f };
-	unsigned row = 0, chunk_cap;
-	uint32_t px;
-	int first = 1;
+	unsigned i;
 
-	/* DCS long writes (DT 0x29), not generic long writes. */
-	if (send_cmd(0x29, col, sizeof(col), 0, 0)) return -1;
-	if (send_cmd(0x29, page, sizeof(page), 0, 0)) return -1;
-	/* MSM DMA descriptor: 4-byte header + payload[0] = 0x2c/0x3c. */
-	chunk_cap = PKT_MAX - 4 - 1;
-	while (row < FB_H) {
-		uint8_t *out = pktbuf + 5;	/* after 4-byte header + DCS byte */
-		unsigned n = 0;
-		unsigned max_pixels = (chunk_cap - 1) / 3;
-		/* qcom,mdss-dsi-wr-mem-start / -continue. */
-		pktbuf[4] = first ? 0x2c : 0x3c;
-		first = 0;
-		while (n < max_pixels && row < FB_H) {
-			unsigned colx = n % FB_W;
-			px = rd32(FB_BASE + (uintptr_t)(row * FB_STRIDE + colx * 4));
-			out[n*3+0] = (uint8_t)(px >> 16);
-			out[n*3+1] = (uint8_t)(px >> 8);
-			out[n*3+2] = (uint8_t)px;
-			n++;
-			if (colx == FB_W - 1) row++;
-		}
-		{
-			unsigned len = make_packet(0x29, pktbuf + 4, 1 + n * 3);
-			dma_send(len, 0);
-			if (dma_wait()) return -1;
-		}
-	}
-	stage("frame pushed");
-	return 0;
+	for (i = 0; i < n; i++)
+		wr32(t[i].addr, t[i].val);
 }
 
-/* One-shot diagnostic: which MMIO writes actually take effect? */
-static void dsi_write_test(void)
+/* ---- MDP5 scanout of the splash framebuffer -----------------------------
+ *
+ * The panel is command mode: it holds whatever last landed in its own GRAM,
+ * so the bootloader logo stays until MDSS pushes a new frame.  Path:
+ *   RGB0 (SSPP) -> LM0 -> INTF1 -> DSI0 CMD-MDP -> panel GRAM
+ * PP0 then refreshes the panel from the same registers on the internal
+ * vsync generator, so the image stays up with no help from the host.
+ */
+static void mdp_scanout(void)
 {
-	uintptr_t d = DSI_BASE;
-	uint32_t v;
+	uint64_t end;
 
-	stage("write test");
-	plog_hex("pre CTRL", rd32(d + DSI_CTRL));
-	plog_hex("pre CLKCTRL", rd32(d + DSI_CLK_CTRL));
-	plog_hex("pre TRIGCTRL", rd32(d + DSI_TRIG_CTRL));
-	plog_hex("pre RESET", rd32(d + DSI_RESET));
-	plog_hex("pre PHYRESET", rd32(d + DSI_PHY_RESET));
-	plog_hex("pre PHYC0", rd8(PHY_CMN + CMN_CTRL_0));
-	plog_hex("pre PLLIE", rd8(PHY_PLL + PLL_IE_TRIM));
-	plog_hex("pre MDP LM0+8", rd32(0x900000UL + 0x45008));
+	stage("mdp setup");
+	mdp_write_all(mdp_cfg, sizeof(mdp_cfg) / sizeof(mdp_cfg[0]));
+	dsb();
+	plog_hex("ctl flush pre", rd32(CTL0_FLUSH));
 	plog_commit();
 
-	wr32(d + DSI_CTRL, 0); dsb();
-	plog_hex("post CTRL0", rd32(d + DSI_CTRL));
-	wr32(d + DSI_CTRL, 0xdeadbeefU); dsb();
-	plog_hex("post CTRL32", rd32(d + DSI_CTRL));
-	wr8(d + DSI_CTRL, 0xf5); dsb();
-	plog_hex("post CTRL8", rd32(d + DSI_CTRL));
-	wr32(d + DSI_CLK_CTRL, 0x23f); dsb();
-	plog_hex("post CLKCTRL", rd32(d + DSI_CLK_CTRL));
-	wr32(d + DSI_TRIG_CTRL, 0x55); dsb();
-	plog_hex("post TRIGCTRL", rd32(d + DSI_TRIG_CTRL));
-	wr8(PHY_CMN + CMN_CTRL_0, 0xa5); dsb();
-	plog_hex("post PHYC0", rd8(PHY_CMN + CMN_CTRL_0));
-	wr8(PHY_PLL + PLL_IE_TRIM, 0x5a); dsb();
-	plog_hex("post PLLIE", rd8(PHY_PLL + PLL_IE_TRIM));
-	wr32(0x900000UL + 0x45008, 0x55); dsb();
-	plog_hex("post MDP", rd32(0x900000UL + 0x45008));
+	wr32(CTL0_FLUSH, CTL_FLUSH_CFG);
+	dsb();
+	wr32(CTL0_START, CTL_START_GO);
+	dsb();
+
+	plog_hex("mdp intr pre", rd32(MDP_INTR_STATUS));
+	plog_commit();
+	end = ticks() + tick_hz() / 10U;	/* 100 ms */
+	while (!(rd32(MDP_INTR_STATUS) & PP0_DONE_INTR)) {
+		if (ticks() > end) {
+			plog_hex("mdp intr timeout", rd32(MDP_INTR_STATUS));
+			break;
+		}
+	}
+	wr32(MDP_INTR_CLEAR, PP0_DONE_INTR);
+
+	wr32(PP0_AUTOREFRESH, PP0_AUTOREFRESH_ON);
+	mdelay(60);
+
+	plog_hex("mdp intr post", rd32(MDP_INTR_STATUS));
+	plog_hex("ctl_start", rd32(CTL0_START));
+	plog_hex("pp_tearcheck", rd32(PP0_TEAR_CHECK_EN));
+	plog_hex("pp_autorefresh", rd32(PP0_AUTOREFRESH));
+	plog_hex("rgb0_cur_src", rd32(RGB0_CURR_SRC0));
+	plog_hex("dsi_status", rd32(DSI_BASE + DSI_STATUS));
+	plog_hex("dsi_cmd_mdp", rd32(DSI_BASE + DSI_CMD_MDP_CTRL));
+	plog_commit();
+	stage("mdp started");
+}
+
+/* ---- main entry ---- */
+
+int dsi_bringup(void)
+{
+	uint32_t ctrl, clkst, clkctl, pll;
+	int inherited;
+
+	/* One clean run: no reset may land in the middle of the scanout. */
+	shim_cancel_watchdog();
+	plog_str("watchdog cancelled\n");
 	plog_commit();
 
-	/* Where is the bootloader's live framebuffer? */
-	plog_hex("VIG0 SRC0", rd32(0x900000UL + 0x5000 + 0x14));
-	plog_hex("RGB0 SRC0", rd32(0x900000UL + 0x15000 + 0x14));
-	plog_hex("DMA0 SRC0", rd32(0x900000UL + 0x25000 + 0x14));
-	plog_hex("VIG0 CURSRC", rd32(0x900000UL + 0x5000 + 0xa4));
-	plog_hex("RGB0 CURSRC", rd32(0x900000UL + 0x15000 + 0xa4));
-	plog_hex("DMA0 CURSRC", rd32(0x900000UL + 0x25000 + 0xa4));
-	plog_commit();
-
-	/* Clock-state probe: DSI CLK_STATUS tells us which domain clocks are
-	 * actually running.  mmcc pclk0 was never enabled in earlier builds. */
+	/* Power on the MDSS domain if the bootloader left it collapsed.
+	 * Without this, DSI register reads hang the interconnect. */
 	{
-		uintptr_t m = MMCC_BASE;
-		stage("clock probe");
-		plog_hex("CLKSTATUS pre", rd32(d + 0x11c));
-		plog_hex("MMCC pclk0 pre", rd32(m + 0x2314));
-		plog_hex("MMCC pclk1 pre", rd32(m + 0x2318));
-		plog_hex("MMCC vsync pre", rd32(m + 0x2324));
+		uint32_t gdscr = rd32(MMCC_BASE + 0x2304);
+		plog_hex("mdss gdscr pre", gdscr);
 		plog_commit();
-
-		/* Enable every MDSS branch clock (CBCR bit 0). */
-		wr32(m + 0x2308, 1);	/* ahb */
-		wr32(m + 0x230c, 1);	/* hdmi ahb */
-		wr32(m + 0x2310, 1);	/* axi */
-		wr32(m + 0x2314, 1);	/* pclk0 */
-		wr32(m + 0x2318, 1);	/* pclk1 */
-		wr32(m + 0x231c, 1);	/* mdp */
-		wr32(m + 0x2324, 1);	/* vsync */
-		wr32(m + 0x233c, 1);	/* byte0 */
-		wr32(m + 0x2340, 1);	/* byte1 */
-		wr32(m + 0x2344, 1);	/* esc0 */
-		wr32(m + 0x2348, 1);	/* esc1 */
-		dsb();
-		/* pclk0 RCG: source 1 = dsi0pll. */
-		wr32(m + 0x2004, 1U << 8); dsb();
-		wr32(m + 0x2000, 1); dsb();
-		plog_hex("pclk0 cfg", rd32(m + 0x2004));
-		plog_hex("MMCC pclk0 post", rd32(m + 0x2314));
-		plog_commit();
-
-		wr32(d + DSI_CLK_CTRL, 0x23f); dsb();
-		mdelay(1);
-		plog_hex("CLKCTRL now", rd32(d + DSI_CLK_CTRL));
-		plog_hex("CLKSTATUS now", rd32(d + 0x11c));
-		plog_commit();
-
-		/* With clocks enabled, retry the write-only CTRL register and
-		 * send a DCS display-off to see if the link is alive now. */
-		wr32(d + DSI_CTRL, 0x11001f5U); dsb();
-		{
-			static const uint8_t dcs_off[] = { 0x28 };
-			stage("display off retry");
-			send_cmd(0x29, dcs_off, sizeof(dcs_off), 100, 1);
-			plog_hex("status post retry", rd32(d + DSI_STATUS0));
+		if (!(gdscr & 0x80000000U)) {	/* GDSC_PWR_ON */
+			plog_str("mdss domain off: powering on\n");
+			plog_commit();
+			/* Clear software collapse bit (bit 0) to allow power on. */
+			wr32(MMCC_BASE + 0x2304, gdscr & ~0x1U);	/* GDSC_COLLAPSE */
+			for (int i = 0; i < 1000000; i++) {
+				if (rd32(MMCC_BASE + 0x2304) & 0x80000000U) {
+					break;
+				}
+			}
+			gdscr = rd32(MMCC_BASE + 0x2304);
+			plog_hex("mdss gdscr post", gdscr);
 			plog_commit();
 		}
 	}
 
-	/* restore the two config registers we care about */
-	wr32(d + DSI_CTRL, 0x10040001U);
-	wr32(d + DSI_TRIG_CTRL, 4);
-	wr8(PHY_CMN + CMN_CTRL_0, 0xff);
-	wr8(PHY_PLL + PLL_IE_TRIM, 4);
-	dsb();
-}
-
-int dsi_bringup(void)
-{
-	uintptr_t d = DSI_BASE;
-	struct pll_conf pc;
-	uint32_t bitrate = (uint32_t)BITRATE;
-
-	/* Live state before we reprogram anything. DSI/PHY reads have been
-	 * proven safe in this harness; commit each so a hang is locatable. */
 	stage("live state");
-	plog_hex("HW version", rd32(d + DSI_CTRL));	/* alias: 0x10040001 */
-	plog_hex("STATUS0", rd32(d + DSI_STATUS0));
-	plog_hex("FIFO_STATUS", rd32(d + DSI_FIFO_STATUS));
-	plog_hex("CLKCTRL", rd32(d + DSI_CLK_CTRL));
-	plog_hex("CLKSTATUS", rd32(d + DSI_CLK_STATUS));
-	plog_hex("CMD_DMA_CTRL", rd32(d + DSI_CMD_DMA_CTRL));
+	plog_hex("HW version", rd32(DSI_BASE + DSI_HW_VERSION));
 	plog_commit();
-	plog_hex("PHY CTRL0", rd8(PHY_CMN + CMN_CTRL_0));
-	plog_hex("PHY CLKCFG1", rd8(PHY_CMN + CMN_CLK_CFG1));
-	plog_hex("PLL status", rd8(PHY_PLL + PLL_RESET_SM_READY_STATUS));
+	ctrl = rd32(DSI_BASE + DSI_CTRL);
+	plog_hex("CTRL", ctrl);
 	plog_commit();
-
-	/* The kernel feeds DSI DMA an IOMMU-mapped IOVA.  We are bare metal
-	 * with a physical pktbuf; put the MDSS SMMU in bypass so the DSI DMA
-	 * reads the actual address instead of translating it. */
-	stage("smmu bypass");
-	plog_hex("SMMU sCR0 pre", rd32(0x00d00000UL));
-	wr32(0x00d00000UL, rd32(0x00d00000UL) | 1U); dsb();
-	plog_hex("SMMU sCR0 post", rd32(0x00d00000UL));
+	clkctl = rd32(DSI_BASE + DSI_CLK_CTRL);
+	plog_hex("CLK_CTRL", clkctl);
 	plog_commit();
-
-	/* Run the real bring-up: PHY, PLL, controller, panel on-commands,
-	 * then push the splash through DSI DMA.  The diagnostic path is
-	 * retained in dsi_write_test() but is no longer called here. */
-	stage("start");
-	plog_hex("bitrate", BITRATE);
-	plog_hex("vco", VCO_RATE);
+	clkst = rd32(DSI_BASE + DSI_CLK_STATUS);
+	plog_hex("CLK_STATUS", clkst);
 	plog_commit();
-
-	if (calc_timing(bitrate, 19200000U)) { stage("timing failed"); return -1; }
-	plog_hex("clk_prepare", tm.clk_prepare);
-	plog_hex("hs_zero", tm.hs_zero);
+	plog_hex("STATUS", rd32(DSI_BASE + DSI_STATUS));
+	plog_commit();
+	plog_hex("FIFO_STATUS", rd32(DSI_BASE + DSI_FIFO_STATUS));
+	plog_commit();
+	plog_hex("LANE_STATUS", rd32(DSI_BASE + DSI_LANE_STATUS));
+	plog_commit();
+	plog_hex("ACK_ERR", rd32(DSI_BASE + DSI_ACK_ERR_STATUS));
+	plog_commit();
+	plog_hex("TIMEOUT", rd32(DSI_BASE + DSI_TIMEOUT_STATUS));
+	plog_commit();
+	plog_hex("SMMU sCR0", rd32(0x00d00000UL));
+	plog_commit();
+	plog_hex("MMCC byte0", rd32(MMCC_BASE + 0x233c));
+	plog_commit();
+	plog_hex("MMCC pclk0", rd32(MMCC_BASE + 0x2314));
+	plog_commit();
+	plog_hex("MMCC esc0", rd32(MMCC_BASE + 0x2344));
 	plog_commit();
 
-	stage("phy enable");
-	phy_enable();
-	pll_calc(VCO_RATE, &pc);
-	plog_hex("dec_start", pc.dec_start);
-	plog_hex("div_frac", pc.div_frac_start);
-	plog_commit();
-	stage("pll program");
-	pll_program(&pc);
-	stage("pll start");
-	if (pll_start()) { stage("pll failed"); return -1; }
-	stage("pll locked");
+	/* Inherit when the bootloader already left CTRL enabled and CLK_CTRL
+	 * with all branch clocks requested.  CLK_STATUS activity bits are not
+	 * a reliable test - they drop when the DSI is idle between frames. */
+	inherited = ((ctrl & 0x1f5U) == 0x1f5U) &&
+		    ((clkctl & CLK_CTRL_GOOD) == CLK_CTRL_GOOD);
+	if (inherited) {
+		/* Bootloader left the link fully alive (this is the normal
+		 * case): do NOT reset the PHY, PLL or the panel, just reuse
+		 * it.  A cold reset wipes the DDIC state for no reason. */
+		stage("link inherited");
+		pll = rd32(PHY_PLL + 0x0cc);
+		plog_hex("PLL status", pll);
+		plog_commit();
+	} else {
+		stage("link dead, full phy init");
+		apply_phy_table();
+		{
+			uint64_t end = ticks() + tick_hz();	/* 1 s */
+			uint32_t v = 0;
+			while (ticks() < end) {
+				v = rd32(PHY_PLL + 0x0cc);
+				if ((v & 0x21U) == 0x21U)
+					break;
+				udelay(1000);
+			}
+			plog_hex("PLL status", v);
+			plog_commit();
+			if ((v & 0x21U) != 0x21U) {
+				stage("pll not ready");
+				return -1;
+			}
+		}
+		stage("pll locked");
+		clkctl = rd32(DSI_BASE + DSI_CLK_CTRL);
+		wr32(DSI_BASE + DSI_CLK_CTRL, clkctl | CLK_CTRL_GOOD);
+		wr32(DSI_BASE + DSI_CTRL, CTRL_GOOD);
+		wr32(DSI_BASE + DSI_TRIG_CTRL, 4);
+		wr32(DSI_BASE + DSI_LANE_CTRL, 0);
+		dsb();
+		mdelay(10);
+		panel_reset();
+	}
 
-	/* Point MMCC byte0 at the DSI PLL and divide by two.
-	 * QCOM RCG: 0x0 = CMD (write 1 to apply), 0x4 = CFG. */
-	wr32(MMCC_BYTE0_CMD, BYTE0_SRC_DSI0 | BYTE0_DIV_2);
-	dsb();
-	wr32(MMCC_BYTE0_CFG, 1);
-	dsb();
-	plog_hex("byte0 cfg", rd32(MMCC_BYTE0_CMD));
-	plog_hex("byte0 cmd", rd32(MMCC_BYTE0_CFG));
-	plog_commit();
-
-	/* Controller: clocks on, soft reset, command mode, 4 lanes. */
-	stage("controller reset");
-	wr32(d + DSI_CTRL, 0);
-	wr32(d + DSI_CLK_CTRL, CLK_CTRL_ALL);
-	dsb();
-	wr32(d + DSI_RESET, 1);
-	dsb();
-	mdelay(20);
-	wr32(d + DSI_RESET, 0);
-	dsb();
-	mdelay(1);
-	/* The soft reset gates the controller clocks again; re-enable them
-	 * before touching any other DSI register. */
-	wr32(d + DSI_CLK_CTRL, CLK_CTRL_ALL);
-	dsb();
-	mdelay(1);
-	plog_hex("DSI CLKCTRL post-reset", rd32(d + DSI_CLK_CTRL));
-	plog_commit();
-	/* Software DMA trigger only; BLOCK_DMA_WITHIN_FRAME hangs without TE. */
-	wr32(d + DSI_TRIG_CTRL, 4);
-	/* Command-mode destination format and DCS memory-write opcodes,
-	 * as mainline dsi_ctrl_setup() programs them. */
-	wr32(d + DSI_CMD_CFG0, 8);		/* RGB888 */
-	wr32(d + DSI_CMD_CFG1, 0x2cU | (0x3cU << 8) | (1U << 16));
-	wr32(d + 0x00c0, 0x1b2bU);	/* t_clk_pre=0x2b, t_clk_post=0x1b (DT) */
-	wr32(d + DSI_LANE_CTRL, 0);
-	wr32(d + DSI_CTRL, CTRL_ENABLE | CTRL_CMD_MODE_EN | CTRL_LANES |
-			   CTRL_CLK_EN | CTRL_ECC_CHECK | CTRL_CRC_CHECK);
-	dsb();
-	mdelay(1);
-	plog_hex("DSI CTRL", rd32(d + DSI_CTRL));
-	plog_hex("DSI STATUS", rd32(d + DSI_STATUS0));
-	plog_hex("DSI CLKCTRL", rd32(d + DSI_CLK_CTRL));
-	plog_hex("DSI TRIGCTRL", rd32(d + DSI_TRIG_CTRL));
-	plog_hex("DSI RESET", rd32(d + DSI_RESET));
-	plog_hex("PHY CTRL0", rd8(PHY_CMN + CMN_CTRL_0));
-	plog_hex("PHY CLKCFG1", rd8(PHY_CMN + CMN_CLK_CFG1));
-	plog_hex("PLL status", rd8(PHY_PLL + PLL_RESET_SM_READY_STATUS));
+	plog_hex("CTRL now", rd32(DSI_BASE + DSI_CTRL));
+	plog_hex("CLK_STATUS now", rd32(DSI_BASE + DSI_CLK_STATUS));
+	plog_hex("TRIG_CTRL", rd32(DSI_BASE + DSI_TRIG_CTRL));
 	plog_commit();
 
-	panel_reset();
-	if (panel_init()) return -1;
-	if (push_frame()) return -1;
+	clk_enable();
+	plog_hex("CTRL post clk", rd32(DSI_BASE + DSI_CTRL));
+	plog_hex("CLK_STATUS final", rd32(DSI_BASE + DSI_CLK_STATUS));
+	plog_commit();
+
+	wr32(DSI_BASE + DSI_ACK_ERR_STATUS, 0xffffffffU);
+	wr32(DSI_BASE + DSI_TIMEOUT_STATUS, 0xffffffffU);
+	dsb();
+
+	if (!inherited) {
+		if (panel_init())
+			return -1;
+	} else {
+		/* The bootloader already ran the vendor init and left the DDIC
+		 * awake.  Re-sending the list - above all SLPOUT 0x11 - blanks
+		 * the display until a DISPON that this panel does not always
+		 * latch again; that produces exactly the observed symptom of
+		 * GRAM updates landing while the screen stays black.  Only make
+		 * sure display-on is asserted, twice (DCS long + generic long). */
+		static const uint8_t colmod[] = { 0x3a, 0x77 };	/* 24bpp RGB888 */
+		static const uint8_t madctl[] = { 0x36, 0x00 };
+		static const uint8_t dcs_on[] = { 0x29 };
+		stage("inherited: colmod+madctl+dispon");
+		/* Pixel depth must be re-asserted: a 32bpp DDIC consumes 4 bytes
+		 * per pixel, so a 3-byte stream only fills 3/4 of each row - which
+		 * is exactly the squashed band seen on screen. */
+		if (send_cmd(DT_DCS_LONG, colmod, sizeof(colmod), 0))
+			return -1;
+		if (send_cmd(DT_DCS_LONG, madctl, sizeof(madctl), 0))
+			return -1;
+		if (send_cmd(DT_DCS_LONG, dcs_on, sizeof(dcs_on), 20))
+			return -1;
+		if (send_cmd(DT_GENERIC_LONG, dcs_on, sizeof(dcs_on), 20))
+			return -1;
+		mdelay(20);
+	}
+
+	/* First-frame probe: only the top 64 rows.  A failure here cannot burn
+	 * the whole frame, and the log names the exact stage and error register. */
+	/* Spot-check the framebuffer before handing it to MDP. */
+	plog_hex("fb px0", rd32(FB_BASE));
+	plog_hex("fb r960 px540",
+		 rd32(FB_BASE + (uintptr_t)(960 * FB_STRIDE + 540 * 4)));
+	plog_commit();
+
+	/* Pixels are handed to MDP now; the DSI pixel-DMA experiments are kept
+	 * compiled out because they cannot be trusted on this DDIC. */
+	mdp_scanout();
+
+	plog_hex("ACK_ERR final", rd32(DSI_BASE + DSI_ACK_ERR_STATUS));
+	plog_hex("TIMEOUT final", rd32(DSI_BASE + DSI_TIMEOUT_STATUS));
+	plog_hex("LANE_STATUS final", rd32(DSI_BASE + DSI_LANE_STATUS));
+	plog_commit();
 	stage("done");
 	return 0;
 }

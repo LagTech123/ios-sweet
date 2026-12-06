@@ -46,11 +46,11 @@ static char decode_glyph(const uint8_t glyph[16])
 	return '?';
 }
 
-void fbsnap_decode(void)
+static void decode_to_plog(const char *begin, const char *end)
 {
 	char line[COLS + 2];
 
-	plog_str("=== XNU EARLY FB CONSOLE ===\n");
+	plog_str(begin);
 	for (unsigned int row = 0; row < ROWS; row++) {
 		int any = 0;
 		for (unsigned int col = 0; col < COLS; col++) {
@@ -69,6 +69,22 @@ void fbsnap_decode(void)
 		line[last + 2] = 0;
 		plog_str(line);
 	}
-	plog_str("=== END XNU EARLY FB CONSOLE ===\n");
+	plog_str(end);
 	plog_commit();
+}
+
+/* Snapshot at shim entry: whatever the PREVIOUS boot left in the framebuffer. */
+void fbsnap_decode(void)
+{
+	decode_to_plog("=== XNU EARLY FB CONSOLE ===\n",
+		       "=== END XNU EARLY FB CONSOLE ===\n");
+}
+
+/* Snapshot from the watchdog path just before reset: whatever XNU wrote to
+ * the framebuffer during THIS boot.  This is the only way to see XNU's early
+ * console when its PMU/VM-init pstore mirror is never reached. */
+void fbsnap_decode_at_reset(void)
+{
+	decode_to_plog("=== XNU FB CONSOLE AT RESET ===\n",
+		       "=== END XNU FB CONSOLE AT RESET ===\n");
 }

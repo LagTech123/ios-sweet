@@ -21,6 +21,19 @@
 #include "ufs.h"
 #endif
 
+#ifdef KAGURA
+/* Read ceiling for the SWEETXNU payload produced by mkpayload.py, read
+ * from the start of the userdata partition (mmcblk0p54). This MUST be
+ * >= the payload length: loader_load() copies adt_off+adt_size bytes
+ * with NO bounds check, so a too-small value silently truncates the
+ * tail of the ADT (the iOS device tree). 2026-11-20: this was 16592272u
+ * (the size of the original xnu-payload.bin), but the kagura root
+ * payload is 16592736 B, so the last 348 B of the ADT were copied from
+ * unread garbage. 16 MiB covers it with margin and keeps the buffer end
+ * at 0x81100000, still 15 MB below the DTB at 0x82000000. */
+#define PAYLOAD_BYTES	16777216u
+#endif
+
 #define IMEM_RESTART_REASON	0x066bf65cUL	/* MSM8996 DT: qcom,msm-imem@66bf000 restart_reason@65c */
 #define RESTART_BOOTLOADER	0x77665500U
 #define PSHOLD			0x004ab000UL	/* MSM8996 DT: restart@4ab000 pshold-base */
@@ -82,6 +95,17 @@ static volatile uint64_t sec_probe[4];	/* CPU1 redistributor write test */
 static volatile uint32_t irq_count, irq_other, irq_last;
 static volatile int irq_src;
 static volatile int watchdog_armed;
+static volatile int watchdog_cancelled;
+
+/* Stop the CPU3 supervisor and the hardware watchdog for the rest of this
+ * boot, so a long bring-up cannot be cut short by a reset. */
+void shim_cancel_watchdog(void)
+{
+	watchdog_cancelled = 1;
+	__asm__ volatile("dsb sy" ::: "memory");
+	wr32(MSM_WDT + WDT_EN, 0);
+	__asm__ volatile("dsb sy" ::: "memory");
+}
 
 /* ICC_SGI1R_EL1 value targeting the calling core only. */
 static uint64_t sgi_self(unsigned id)
@@ -215,7 +239,16 @@ void secondary_main(uint64_t idx)
 		plog_str("WATCHDOG armed (40s)\n");
 		plog_commit();
 		delay_ms(40000);
+		if (watchdog_cancelled) {
+			plog_str("WATCHDOG cancelled\n");
+			plog_commit();
+			for (;;)
+				__asm__ volatile("wfe");
+		}
 		plog_str("WATCHDOG reset\n");
+		/* Last chance to see XNU's early framebuffer console: XNU's own
+		 * pstore mirror lives in VM init, which may never be reached. */
+		fbsnap_decode_at_reset();
 		reset(0);
 	}
 	sec_mpidr[idx] = rsr("mpidr_el1") | (1ULL << 63);
@@ -260,6 +293,7 @@ static void arm_xnu_watchdog(void)
 	uint64_t ret;
 
 	watchdog_armed = 1;
+	watchdog_cancelled = 0;
 	__asm__ volatile("dsb sy" ::: "memory");
 	ret = smc(PSCI_CPU_ON, cpu_mpidr[3], (uintptr_t)secondary_entry, 3);
 	plog_hex("WDT cpu_on", (uint32_t)ret);
@@ -478,6 +512,13 @@ void shim_main(uint64_t dtb)
 	con_splash();
 	plog_str("splash drawn\n");
 	plog_commit();
+	/* Bring up the eMMC and parse the GPT before the loader runs: the XNU
+	 * payload is read from the userdata partition. */
+	stage = "emmc";
+	emmc_probe();
+	dsi_bringup();
+	plog_str("scanout active\n");
+	plog_commit();
 #else
 	con_clear(RED);
 #endif
@@ -487,9 +528,18 @@ void shim_main(uint64_t dtb)
 	con_str("SHIM", "sweet milestone 4: xnu loader");
 #endif
 	con_skip();
-	if (!loader_chain_payload_present(dtb))
-		arm_xnu_watchdog();
+	arm_xnu_watchdog();
+#ifdef KAGURA
+	/* Prefer the payload stored in userdata; the ABL ramdisk is the fallback
+	 * for diagnostic images that carry no flash payload. */
+	const char *why;
+	if (emmc_ready())
+		why = loader_boot_flash(PAYLOAD_BYTES);
+	else
+		why = loader_boot(dtb);
+#else
 	const char *why = loader_boot(dtb);
+#endif
 	con_str("LOADER", why);
 	plog_str("loader=");
 	plog_str(why);
@@ -507,8 +557,6 @@ void shim_main(uint64_t dtb)
 	con_str("SHIM", "kagura diagnostics done");
 	plog_str("diag done\n");
 	plog_commit();
-	stage = "emmc";
-	emmc_probe();
 	stage = "dsi";
 	plog_str("dsi bringup\n");
 	plog_commit();

@@ -3,9 +3,7 @@
 
 With an optional third argument, the file is a payload embedded in the
 ramdisk and /chosen linux,initrd-start/end are patched to point at it.
-SWEETXNU payloads use normal gzip; KAG2TWRP payloads use gzip made of stored
-deflate blocks, which the shim can unpack in place if ABL did not already
-decompress the ramdisk.
+The payload must be a SWEETXNU payload (normal gzip ramdisk).
 """
 import gzip
 import hashlib
@@ -17,20 +15,6 @@ import tempfile
 import zlib
 
 STOCK = '/mnt/d/xz/dump/boot.img'
-
-
-def gzip_stored(data):
-    """Valid gzip stream made only of stored deflate blocks; the shim can
-    unpack it in place with ~20 lines of code."""
-    out = bytearray(b'\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03')
-    for off in range(0, len(data), 65535):
-        chunk = data[off:off + 65535]
-        final = 1 if off + len(chunk) == len(data) else 0
-        out.append(final)
-        out += struct.pack('<HH', len(chunk), 0xffff ^ len(chunk))
-        out += chunk
-    out += struct.pack('<II', zlib.crc32(data) & 0xffffffff, len(data) & 0xffffffff)
-    return bytes(out)
 
 
 def patch_dtb(dtb, rd_start, rd_end):
@@ -72,14 +56,15 @@ def main():
     if payload_path:
         payload = open(payload_path, 'rb').read()
         magic = payload[:8]
-        if magic not in (b'SWEETXNU', b'KAG2TWRP'):
+        if magic != b'SWEETXNU':
             raise SystemExit('unknown payload magic %r' % magic)
         rd_end = rd_start + len(payload)
         dtbs = patch_dtb(dtbs, rd_start, rd_end)
-        if magic == b'SWEETXNU':
-            rd = gzip.compress(payload, 9, mtime=0)
-        else:
-            rd = gzip_stored(payload)
+        # Store the payload raw.  The ABL copies the ramdisk verbatim, and the
+        # shim looks for the SWEETXNU magic at initrd-start, so a gzipped
+        # ramdisk hands it compressed bytes and it reports "no SWEETXNU
+        # payload" - which is exactly what the first boot-partition run did.
+        rd = payload
         print('payload', magic.decode(), len(payload), 'initrd', hex(rd_start), '..', hex(rd_end))
     else:
         cpio = b'070701' + b''.join(

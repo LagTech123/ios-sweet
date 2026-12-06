@@ -1,0 +1,377 @@
+diff --git a/bsd/dev/kagura_emmc.c b/bsd/dev/kagura_emmc.c
+index c729258..4bbc7f3 100644
+--- a/bsd/dev/kagura_emmc.c
++++ b/bsd/dev/kagura_emmc.c
+@@ -1012,14 +1012,25 @@ struct kagura_slog_header {
+ 	uint64_t total, seq;
+ };
+ 
+-/* 0225: MSM8996 TLMM block; GPIO n is at 0x1000*n, +0x0 CFG, +0x4 IN.
+- * DT gpio_keys/cam_snapshot = <&tlmm 4 GPIO_ACTIVE_LOW>. */
+-#define KAGURA_TLMM_PA        0x01010000ULL
+-#define KAGURA_TLMM_SZ        0x00300000ULL
+-#define KAGURA_GPIO_CAM_SNAP  4u
+-
+-static volatile uint32_t *kagura_tlmm;
+-static int kagura_cam_released = 1;
++/* 0226: the camera key is NOT on the SoC TLMM block. The kagura device tree
++ * says gpio_keys/cam_snapshot = <&pm8994_gpios 4 GPIO_ACTIVE_LOW>, and phandle
++ * 0x1d resolves to soc/qcom,spmi@400f000/qcom,pm8994@0/gpios: PM8994 SPMI
++ * GPIO4, register block 0xC300, STATUS1 at +0x08 (PMIC4-generation layout).
++ * 0225 polled TLMM GPIO4 instead, an unconnected pin that reads 0, so the
++ * console muted itself on the first tick. Read through the read-only observer
++ * path in sweet_spmi.c: one EXT_READL, no PMIC writes. */
++#define KAGURA_PMIC_GPIO4_BASE   0xC300u
++#define KAGURA_PMIC_GPIO4_STAT1  (KAGURA_PMIC_GPIO4_BASE + 0x08u)
++#define KAGURA_CAMKEY_ARM_TICKS  15
++
++extern int sweet_spmi_init(void);
++extern int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++
++static int kagura_cam_armed;    /* set once a released level is seen */
++static int kagura_cam_pressed;
++static int kagura_cam_ticks;
++static int kagura_spmi_state;   /* 0 untried, 1 ready, -1 unavailable */
++static int kagura_cam_quiet;    /* stop retrying after a hard failure */
+ 
+ static void
+ kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -1035,19 +1046,54 @@ kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
+ 		 * byte means the panel cannot be starved by the log volume and the
+ 		 * cost is bounded to one screen of pixels per second. */
+ 		sweet_early_live_flush();
+-		/* 0225: camera (snapshot) button toggles the on-screen console.
+-		 * The pin is active low, so it reads 0 while pressed. Polled at
+-		 * 1 Hz: no interrupt work, and this thread may sleep on the map. */
+-		if (kagura_tlmm == NULL) {
+-			kagura_tlmm = (volatile uint32_t *)ml_io_map(KAGURA_TLMM_PA,
+-			    KAGURA_TLMM_SZ);
+-			if (kagura_tlmm != NULL) {
+-				printf("KAGURA CAMKEY: TLMM cfg=%#x in=%u (GPIO%u active-low)\n",
+-				    kagura_tlmm[(KAGURA_GPIO_CAM_SNAP * 0x1000u) / 4],
+-				    kagura_tlmm[(KAGURA_GPIO_CAM_SNAP * 0x1000u + 4u) / 4] & 1u,
+-				    KAGURA_GPIO_CAM_SNAP);
+-			} else {
+-				printf("KAGURA CAMKEY: TLMM map failed\n");
++		/* 0226: camera (snapshot) button toggles the on-screen console.
++		 * PM8994 GPIO4, active low. Polled at 1 Hz, armed only after a
++		 * released sample and never before KAGURA_CAMKEY_ARM_TICKS seconds,
++		 * so a stuck or floating pin can never mute the console during
++		 * boot - which is exactly what 0225 did. */
++		if (kagura_cam_ticks < 1000000) {
++			kagura_cam_ticks++;
++		}
++		if (kagura_cam_ticks > KAGURA_CAMKEY_ARM_TICKS && !kagura_cam_quiet) {
++			uint8_t stat = 0;
++			if (kagura_spmi_state == 0) {
++				kagura_spmi_state = (sweet_spmi_init() == 0) ? 1 : -1;
++				if (kagura_spmi_state < 0) {
++					kprintf("KAGURA CAMKEY: SPMI unavailable, button disabled\n");
++					kagura_cam_quiet = 1;
++				} else {
++					uint8_t s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
++					(void)sweet_spmi_read(0, 0xC308u, &s1);
++					(void)sweet_spmi_read(0, 0xC30Au, &s2);
++					(void)sweet_spmi_read(0, 0xC340u, &s3);
++					(void)sweet_spmi_read(0, 0xC346u, &s4);
++					(void)sweet_spmi_read(0, 0xC305u, &s5);
++					kprintf("KAGURA CAMKEY: PM8994 gpio4 stat1=%#x stat2=%#x mode=%#x en=%#x sub=%#x\n",
++					    s1, s2, s3, s4, s5);
++				}
++			}
++			if (kagura_spmi_state == 1 && !kagura_cam_quiet) {
++				if (sweet_spmi_read(0, KAGURA_PMIC_GPIO4_STAT1, &stat) == 0) {
++					int pressed = (stat & 1u) == 0;   /* active low */
++					if (!kagura_cam_armed) {
++						if (!pressed) {
++							kagura_cam_armed = 1;
++							kprintf("KAGURA CAMKEY: armed, stat1=%#x\n", stat);
++						}
++					} else if (pressed != kagura_cam_pressed) {
++						kagura_cam_pressed = pressed;
++						kprintf("KAGURA CAMKEY: %s stat1=%#x\n",
++						    pressed ? "pressed" : "released", stat);
++						if (pressed) {
++							int on = sweet_console_toggle();
++							kprintf("KAGURA CAMKEY: on-screen console %s\n",
++							    on ? "ON" : "OFF");
++						}
++					}
++				} else {
++					kagura_cam_quiet = 1;
++					kprintf("KAGURA CAMKEY: PMIC read failed, button disabled\n");
++				}
+ 			}
+ 		}
+ 		if (kagura_tlmm != NULL) {
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 1981490..50cd893 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -88,9 +88,11 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+ 	/* Restrict access to the battery blocks; keys retain their own lanes. */
+ 	unsigned peripheral = addr >> 8;
++	/* 0226: 0xC3 is the PM8994 GPIO block, read for the camera key. Still a
++	 * one-byte EXT_READL; no PMIC write exists in this file. */
+ 	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
+ 	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+-	    peripheral != 0x13 && peripheral != 0x48)) {
++	    peripheral != 0x13 && peripheral != 0x48 && peripheral != 0xC3)) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 38e6354..286fa23 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -358,12 +358,41 @@ static void
+ live_clear_row(unsigned int row)
+ {
+ 	live_nonempty[row] = 0;
++	live_dirty[row] = 1;
+ 	for (unsigned int col = 0; col < LIVE_MAX_COLS; col++) {
+ 		live_text[row][col] = ' ';
+ 	}
++}
++
++/* 0226: draw one whole row from the shadow. Caller holds live_lock. */
++static void
++live_draw_row_locked(unsigned int row)
++{
+ 	for (unsigned int col = 0; col < live_cols; col++) {
+-		live_draw_cell(row, col, ' ');
++		live_draw_cell(row, col, (unsigned char)live_text[row][col]);
+ 	}
++	live_dirty[row] = 0;
++}
++
++/* 0226: never block a console byte on the panel. */
++static int
++live_lock_try(void)
++{
++	return __sync_lock_test_and_set(&live_lock, 1) == 0;
++}
++
++/* 0226: bounded wait for the drawing path. 20000 yields is tens of
++ * microseconds, after which the caller simply skips this pass. */
++static int
++live_lock_wait(void)
++{
++	for (unsigned int i = 0; i < 20000u; i++) {
++		if (__sync_lock_test_and_set(&live_lock, 1) == 0) {
++			return 1;
++		}
++		__asm__ volatile("yield" ::: "memory");
++	}
++	return 0;
+ }
+ 
+ void
+@@ -373,7 +402,8 @@ sweet_early_live_set(volatile uint32_t *fb, unsigned int stride_px,
+ 	if (fb == NULL || cols == 0 || rows == 0) {
+ 		return;
+ 	}
+-	while (__sync_lock_test_and_set(&live_lock, 1)) {
++	if (!live_lock_wait()) {
++		return;
+ 	}
+ 	live_fb = NULL;
+ 	live_stride = stride_px;
+@@ -381,60 +411,68 @@ sweet_early_live_set(volatile uint32_t *fb, unsigned int stride_px,
+ 	live_rows = rows > LIVE_MAX_ROWS ? LIVE_MAX_ROWS : rows;
+ 	live_row = 0;
+ 	live_col = 0;
+-	live_fb = fb;
+ 	for (unsigned int r = 0; r < live_rows; r++) {
+ 		live_clear_row(r);
+ 	}
++	live_fb = fb;
++	/* 0226: paint the cleared screen here. The replay below only fills the
++	 * shadow, so without this the panel keeps the early renderer's last frame
++	 * (a half-drawn line) until the first 1 Hz flush. */
++	for (unsigned int r = 0; r < live_rows; r++) {
++		live_draw_row_locked(r);
++	}
+ 	__sync_lock_release(&live_lock);
+ 	sweet_early_display_commit();
+ }
+ 
+-/* 0224: bounded wait. The old code returned at once when the lock was held,
+- * which is what turned a busy repaint into missing characters. */
+-static int
+-live_lock_wait(void)
+-{
+-	for (unsigned int i = 0; i < 100000u; i++) {
+-		if (__sync_lock_test_and_set(&live_lock, 1) == 0) {
+-			return 1;
+-		}
+-		__asm__ volatile("yield" ::: "memory");
+-	}
+-	return 0;
+-}
++/* 0226: the shadow is updated here; drawing happens inline for one cell and
++ * in sweet_early_live_flush() for whole rows. */
++
+ 
+-/* 0224: shadow only. Drawing happens in sweet_early_live_flush() at 1 Hz, so a
+- * console byte costs a store instead of a 1,024-pixel cell. This is also what
+- * lets the normal console path feed the panel: _cnputs() calls this per byte. */
++/* 0226: one console byte = one shadow store plus, when the panel is idle, one
++ * 512-pixel cell. sweet_log_append() feeds this for every console byte, so the
++ * kernel log and the on-screen grid cannot drift apart. */
+ void
+ sweet_early_live_putc(char c)
+ {
+ 	if (sweet_console_glyphs_off() || live_fb == NULL) {
+ 		return;
+ 	}
+-	if (!live_lock_wait()) {
+-		return;
+-	}
++	/* 0226: the shadow is written WITHOUT taking the draw lock. The console
++	 * path is already serialized by the console lock, the only other reader is
++	 * the 1 Hz flush, and a torn row is repaired by the next flush. A byte is
++	 * therefore never dropped because the panel happens to be busy. */
+ 	if (c == '\r') {
+-		/* 0224: a carriage return is a column reset, not a dropped byte. */
+ 		live_col = 0;
+-	} else if (c == '\n' || live_col >= live_cols) {
++		return;
++	}
++	if (c == '\n' || live_col >= live_cols) {
+ 		live_col = 0;
+ 		live_row = (live_row + 1) % live_rows;
+ 		live_clear_row(live_row);
+-		live_dirty[live_row] = 1;
+-	} else {
+-		if (c == '\t') {
+-			c = ' ';
+-		}
+-		if ((unsigned char)c >= 32 && (unsigned char)c < 127) {
+-			live_text[live_row][live_col] = c;
+-			live_nonempty[live_row] = 1;
+-			live_dirty[live_row] = 1;
+-			live_col++;
++		if (live_lock_try()) {
++			live_draw_row_locked(live_row);
++			__sync_lock_release(&live_lock);
+ 		}
++		return;
++	}
++	if (c == '\t') {
++		c = ' ';
++	}
++	if ((unsigned char)c < 32 || (unsigned char)c >= 127) {
++		return;
++	}
++	unsigned int row = live_row, col = live_col;
++	live_text[row][col] = (unsigned char)c;
++	live_nonempty[row] = 1;
++	live_dirty[row] = 1;
++	live_col = col + 1;
++	/* Draw just this cell when the panel is idle. 512 pixel stores per byte is
++	 * what makes the console look live instead of ticking once a second. */
++	if (live_lock_try()) {
++		live_draw_cell(row, col, (unsigned char)c);
++		__sync_lock_release(&live_lock);
+ 	}
+-	__sync_lock_release(&live_lock);
+ }
+ 
+ /* 0224: draw every row that changed since the last call, then kick the panel.
+@@ -443,32 +481,21 @@ sweet_early_live_putc(char c)
+ void
+ sweet_early_live_flush(void)
+ {
+-	if (sweet_console_glyphs_off() || live_fb == NULL || !live_lock_wait()) {
++	if (sweet_console_glyphs_off() || live_fb == NULL) {
+ 		return;
+ 	}
+ 	int drew = 0;
+-	char row_copy[LIVE_MAX_COLS];
+ 	for (unsigned int r = 0; r < live_rows; r++) {
+ 		if (!live_dirty[r]) {
+ 			continue;
+ 		}
+-		/* Copy the row and release the lock before drawing it: a cell is
+-		 * 1,024 uncached stores, and holding the lock for 59 of them is what
+-		 * used to drop console bytes. */
+-		for (unsigned int col = 0; col < live_cols; col++) {
+-			row_copy[col] = live_text[r][col];
+-		}
+-		live_dirty[r] = 0;
+-		__sync_lock_release(&live_lock);
+-		for (unsigned int col = 0; col < live_cols; col++) {
+-			live_draw_cell(r, col, (unsigned char)row_copy[col]);
+-		}
+-		drew = 1;
+ 		if (!live_lock_wait()) {
+ 			break;
+ 		}
++		live_draw_row_locked(r);
++		__sync_lock_release(&live_lock);
++		drew = 1;
+ 	}
+-	__sync_lock_release(&live_lock);
+ 	if (drew) {
+ 		sweet_early_display_commit();
+ 	}
+@@ -483,29 +510,17 @@ sweet_early_live_active(void)
+ void
+ sweet_early_live_repaint(void)
+ {
+-	if (sweet_console_glyphs_off() || live_fb == NULL || !live_lock_wait()) {
++	if (sweet_console_glyphs_off() || live_fb == NULL) {
+ 		return;
+ 	}
+-	/* 0224: only rows that hold text. A blank row is already the colour a
+-	 * client blit leaves behind, so redrawing it is pure cost. */
+-	char row_copy[LIVE_MAX_COLS];
+ 	for (unsigned int r = 0; r < live_rows; r++) {
+-		if (!live_nonempty[r]) {
+-			continue;
+-		}
+-		for (unsigned int col = 0; col < live_cols; col++) {
+-			row_copy[col] = live_text[r][col];
+-		}
+-		live_dirty[r] = 0;
+-		__sync_lock_release(&live_lock);
+-		for (unsigned int col = 0; col < live_cols; col++) {
+-			live_draw_cell(r, col, (unsigned char)row_copy[col]);
+-		}
+ 		if (!live_lock_wait()) {
+ 			return;
+ 		}
++		live_draw_row_locked(r);
++		__sync_lock_release(&live_lock);
+ 	}
+-	__sync_lock_release(&live_lock);
++	sweet_early_display_commit();
+ }
+ 
+ /* 0225: one gate for every glyph path, so the camera button can override the
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index a0dfea6..eab7fbe 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -282,16 +282,10 @@ _cnputs(char *c, int size, bool poll)
+ 	extern int disableConsoleOutput;
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* 0226: sweet_log_append() already tees every byte into the on-screen
++	 * shadow (it calls sweet_early_putc -> sweet_early_live_putc), so the 0224
++	 * loop here fed every character to the panel twice. */
+ 	sweet_log_append(c, size);
+-	/* 0224: feed the on-screen shadow from the real console path. Until now
+-	 * only markers and the early renderer reached it, which is why the panel
+-	 * went silent once the kernel switched to _cnputs(). */
+-	{
+-		extern void sweet_early_live_putc(char);
+-		for (int i = 0; i < size; i++) {
+-			sweet_early_live_putc(c[i]);
+-		}
+-	}
+ 	/* 0225: same gate as sweet_early.c so the camera button also stops the
+ 	 * cons_ops path, not just the live grid. */
+ 	extern int sweet_console_glyphs_off(void);

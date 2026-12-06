@@ -9,11 +9,14 @@ import hashlib, os, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
 
-# Kernel-managed RAM: clean upper DDR bank (0x1_00000000..0x15eabffff).
-# All fixed Qualcomm carve-outs (splash, modem, pstore, dynamic pools) are in
-# the low bank, so keep XNU out of 0x80000000..0xdfffffff.
-PHYS_BASE = 0x100000000
-MEM_SIZE = 0x5eac0000
+# Kernel-managed RAM for kagura.  The whole 3 GiB of DRAM is
+# 0x80000000..0xbfffffff: there is NO bank at 0x1_00000000 (that is sweet's
+# SM7150 6 GiB layout, and copying the kernel there writes past the end of
+# RAM and hangs immediately).  Keep clear of the shim + splash framebuffer
+# (0x80080000..0x85a00000) below and of the ramoops/pstore carve-out at
+# 0xa7f00000 above; the panic log is carved from the top of this window.
+PHYS_BASE = int(os.environ.get("SWEET_PHYS_BASE", "0x88000000"), 0)
+MEM_SIZE = int(os.environ.get("SWEET_MEM_SIZE", "0x1f000000"), 0)
 # Panic log buffer, carved from the TOP of the dram range and exposed to XNU as
 # /pram + /chosen/embedded-panic-log-size. Without it, pe_init.c's
 # check_for_panic_log() leaves gPanicBase == 0, debug_log_init() bails out twice
@@ -28,7 +31,11 @@ SOC_BASE = 0x01000000
 
 GICD, GICD_SIZE = 0x09bc0000, 0x10000
 GICR, GICR_SIZE = 0x09c00000, 0x100000
-FB, FB_SIZE = 0x83401000, 0x23ff000
+# 8 MB is enough for 1080x1920 at stride 4352 (0x7f8000 bytes).  The old
+# 0x23ff000 (36 MB) made fbcon_probe() call ml_io_map_wcomb() with a region
+# larger than the 32 MB of L3 PTEs preallocated at virtual_space_start, so
+# pmap_map_bd_with_options() panicked at vaddr=virt+0x2000000 (pmap.c:1835).
+FB, FB_SIZE = 0x83401000, 0x800000
 SWEET_ECID = 0x5357454554000001  # 'SWEET' + 1, synthetic
 FB_W, FB_H, FB_STRIDE = 1080, 1920, 4352
 # Kagura uses eMMC/SDHCI (soc/sdhci@7464900), not UFS. Do not publish a
