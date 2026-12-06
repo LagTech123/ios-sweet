@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/kagura_emmc.c b/bsd/dev/kagura_emmc.c
-index c729258..4bbc7f3 100644
+index c729258..8cfaf05 100644
 --- a/bsd/dev/kagura_emmc.c
 +++ b/bsd/dev/kagura_emmc.c
 @@ -1012,14 +1012,25 @@ struct kagura_slog_header {
@@ -36,7 +36,7 @@ index c729258..4bbc7f3 100644
  
  static void
  kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
-@@ -1035,19 +1046,54 @@ kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -1035,29 +1046,54 @@ kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
  		 * byte means the panel cannot be starved by the log volume and the
  		 * cost is bounded to one screen of pixels per second. */
  		sweet_early_live_flush();
@@ -53,6 +53,7 @@ index c729258..4bbc7f3 100644
 -				    KAGURA_GPIO_CAM_SNAP);
 -			} else {
 -				printf("KAGURA CAMKEY: TLMM map failed\n");
+-			}
 +		/* 0226: camera (snapshot) button toggles the on-screen console.
 +		 * PM8994 GPIO4, active low. Polled at 1 Hz, armed only after a
 +		 * released sample and never before KAGURA_CAMKEY_ARM_TICKS seconds,
@@ -60,7 +61,15 @@ index c729258..4bbc7f3 100644
 +		 * boot - which is exactly what 0225 did. */
 +		if (kagura_cam_ticks < 1000000) {
 +			kagura_cam_ticks++;
-+		}
+ 		}
+-		if (kagura_tlmm != NULL) {
+-			int level = (int)(kagura_tlmm[(KAGURA_GPIO_CAM_SNAP * 0x1000u + 4u) / 4] & 1u);
+-			if (level == 0 && kagura_cam_released) {
+-				int on = sweet_console_toggle();
+-				printf("KAGURA CAMKEY: on-screen console %s\n", on ? "ON" : "OFF");
+-				kagura_cam_released = 0;
+-			} else if (level != 0) {
+-				kagura_cam_released = 1;
 +		if (kagura_cam_ticks > KAGURA_CAMKEY_ARM_TICKS && !kagura_cam_quiet) {
 +			uint8_t stat = 0;
 +			if (kagura_spmi_state == 0) {
@@ -103,7 +112,7 @@ index c729258..4bbc7f3 100644
 +				}
  			}
  		}
- 		if (kagura_tlmm != NULL) {
+ 		uint64_t total = sweet_log_position();
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 index 1981490..50cd893 100644
 --- a/bsd/dev/sweet_spmi.c
