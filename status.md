@@ -4,7 +4,32 @@ This file holds the long-form bring-up history and the exact device-state rules 
 live in `README.md`. Keep `README.md` short; update this file and
 `D:\xz\XPERIA-PORT-HANDOFF.md` when a milestone is reached.
 
-## Current status (2026-12-06, session 39w) - read this first, everything below is history
+## Current status (2026-12-06, session 39x) - read this first, everything below is history
+
+- **On-screen console: two real root causes found and fixed in 0226.** The 0224 payload booted normally
+  (205 execs, `PANIC 0`, the usual `xpcproxy` loop) but the panel never updated. The ramoops tail had the
+  answer, one second into the boot: `KAGURA CAMKEY: TLMM cfg=0x2c0 in=0 (GPIO4 active-low)` followed by
+  `KAGURA CAMKEY: on-screen console OFF`.
+- **The camera key is PM8994 SPMI GPIO4, not TLMM GPIO4.** The device tree has
+  `gpio_keys/cam_snapshot = <0x1d 4 1>` and phandle `0x1d` resolves to
+  `soc/qcom,spmi@400f000/qcom,pm8994@0/gpios`. All four keys are PMIC pins: `vol_dn` GPIO2 `0xC100`,
+  `vol_up` GPIO3 `0xC200`, `cam_snapshot` GPIO4 `0xC300`, `cam_focus` GPIO5 `0xC400`, all active low,
+  `linux,code` `0x72`/`0x73`/`0x2fe`/`0x210`. TLMM GPIO4 is unconnected and reads 0, so the first 1 Hz
+  poll looked like a press and `sweet_console_forced = 1` gated every glyph path.
+- **0224 also had two plumbing defects.** `sweet_log_append()` already tees every console byte into the
+  shadow through `sweet_early_putc() -> sweet_early_live_putc()`, so the extra loop in `_cnputs()` wrote
+  every character twice; and `sweet_early_live_set()` cleared the grid and replayed into the shadow only,
+  never painting the screen.
+- **0226 fixes all of it.** SPMI `EXT_READL` on `0xC308` (block `0xC300` + `0x08`) through the read-only
+  observer path in `bsd/dev/sweet_spmi.c`, whose peripheral allow-list gains `0xC3`; the toggle is armed
+  only after a released sample and never before 15 s. Duplicate feed removed; `live_putc()` writes the
+  shadow without the draw lock and paints one 512-pixel cell inline when idle; `live_set()` paints before
+  replaying; `flush()`/`repaint()` draw whole rows with one lock hold each.
+- **`printf()` from a kernel thread does not reach the p54 ring.** It goes `conslog_putc()` -> ramoops +
+  LCD; only `kprintf()` reaches `_cnputs()` -> `sweet_log_append()`. Ring-visible diagnostics must use
+  `kprintf()`; ramoops only holds the first ~256 KiB of the boot.
+
+## Previous status (2026-12-06, session 39w) - memory is disproved, the single core is the throttle
 
 - Device: Xperia XZ F8331 (`kagura`). iOS 16.7.16 userland boots to SpringBoard/backboardd; **still no UI**.
 - **Memory is disproved as the blocker.** `ram895-boot2` (committed 894 MiB payload, no device write) ran ~11 min:
