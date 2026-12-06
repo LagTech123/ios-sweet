@@ -1,5 +1,5 @@
 diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
-index 9b011af..7f5f1a2 100644
+index 9b011af..889889a 100644
 --- a/osfmk/arm64/sweet_early.c
 +++ b/osfmk/arm64/sweet_early.c
 @@ -146,16 +146,6 @@ sweet_early_display_commit(void)
@@ -19,7 +19,18 @@ index 9b011af..7f5f1a2 100644
  	/* Exact shim kickoff: CTL0_FLUSH then CTL0_START, no MMIO reads. */
  	kagura_mdp_ctl[CTL0_FLUSH_OFF / 4] = CTL_FLUSH_CFG;
  	__asm__ volatile("dsb sy" ::: "memory");
-@@ -360,6 +350,7 @@ sweet_console_pull(void)
+@@ -230,6 +220,10 @@ sweet_early_clear_row(void)
+  * Cost is one full screen of uncached stores per tick (~2M), which is ~30 ms
+  * on this core at 1 Hz.
+  */
++/* 0232: the helper is defined next to the relocate code at the bottom of this
++ * file, but the console paths above call it, so declare it first. */
++static void sweet_early_fb_clean(unsigned int first_row, unsigned int rows);
++
+ void
+ sweet_console_pull(void)
+ {
+@@ -360,6 +354,7 @@ sweet_console_pull(void)
  			sweet_log_append(hb, hn > 95 ? 95 : hn);
  		}
  	}
@@ -27,17 +38,6 @@ index 9b011af..7f5f1a2 100644
  	sweet_early_display_commit();
  	/* 0229: silence the push renderer only after this renderer has actually
  	 * painted. Previously the flag was set BEFORE the draw and never cleared,
-@@ -385,6 +376,10 @@ sweet_early_putc(char c)
- 	}
- }
- 
-+/* 0232: the helper is defined next to the relocate code at the bottom of this
-+ * file, but the console paths below call it, so declare it first. */
-+static void sweet_early_fb_clean(unsigned int first_row, unsigned int rows);
-+
- void
- sweet_early_fb_putc(char c)
- {
 @@ -407,6 +402,8 @@ sweet_early_fb_putc(char c)
  		early_row = (early_row + 1) % EARLY_ROWS;
  		sweet_early_clear_row();
