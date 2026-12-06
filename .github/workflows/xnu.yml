@@ -20,7 +20,8 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main]
+    # kagura added 2026-12-06: build on the working branch without moving main.
+    branches: [main, kagura]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
