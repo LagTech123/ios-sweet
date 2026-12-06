@@ -1,0 +1,164 @@
+diff --git a/bsd/dev/kagura_emmc.c b/bsd/dev/kagura_emmc.c
+index b169bdb..538aa0f 100644
+--- a/bsd/dev/kagura_emmc.c
++++ b/bsd/dev/kagura_emmc.c
+@@ -1025,6 +1025,7 @@ struct kagura_slog_header {
+ 
+ extern void sweet_log_append(const char *c, int size);
+ extern void sweet_console_pull(void);
++extern void sweet_early_display_commit(void);
+ 
+ /* 0227: printf() from this thread reaches ramoops but not the persistent ring
+  * once the video console owns cons_ops, so diagnostics are appended to the ring
+@@ -1060,6 +1061,10 @@ kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
+ 	    (unsigned long long)base, KAGURA_SLOG_RING_SECTS * KEMMC_SECTOR / 1024);
+ 	for (;;) {
+ 		(void)tsleep(&kagura_slog_chan, PZERO, "kaguraslog", hz);
++		/* 0230: re-kick the MDP every second no matter what the renderer does.
++		 * A command-mode panel holds the last frame in its own GRAM when the
++		 * scanout stalls, which looks exactly like a frozen renderer. */
++		sweet_early_display_commit();
+ 		/* 0227: 1 Hz pull render. Read the last screenful out of the ring and
+ 		 * repaint every cell, so the panel can never drift from the log. */
+ 		sweet_console_pull();
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 98b86f8..4bee47d 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -744,11 +744,15 @@ sweet_log_set_fb(volatile uint32_t *fb, unsigned int stride_px,
+ 	/* 0227: the panel is now driven by sweet_console_pull() from the 1 Hz log
+ 	 * thread, straight out of this ring. The old live grid cleared the screen
+ 	 * here, replayed the ring into a shadow and never painted it, which is
+-	 * exactly where 0224 and 0226 froze. Nothing to do. */
+-	(void)fb;
++	 * exactly where 0224 and 0226 froze. */
++	/* 0230: do not throw the handover away. Point every console write at the
++	 * buffer AppleCLCD actually presents, so we can never be drawing into a
++	 * surface nobody scans out. */
++	extern void sweet_early_fb_repoint(volatile uint32_t *fb);
+ 	(void)stride_px;
+ 	(void)cols;
+ 	(void)rows;
++	sweet_early_fb_repoint(fb);
+ }
+ 
+ 
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index c14f252..3daeace 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -130,8 +130,15 @@ void
+ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ {
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+-	uint32_t requested = 1;
++	/* 0230: the `cpus` arg used to be parsed and then ignored, so the cmdline
++	 * could not limit anything. It bounds the loop now: cpus=2 starts cluster 0
++	 * only, which is the safe step (the sibling port panicked while registering
++	 * the second physical cluster). No arg means every CPU in the topology. */
++	uint32_t requested = topology->num_cpus;
+ 	PE_parse_boot_argn("cpus", &requested, sizeof(requested));
++	if (requested == 0 || requested > topology->num_cpus) {
++		requested = topology->num_cpus;
++	}
+ 	IOLog("SWEET CPU: requested=%u selected=%u (limit=%u)\n",
+ 	    requested, topology->num_cpus, SWEET_SMP_MAX_CPUS);
+ 
+@@ -152,20 +159,23 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
+ 		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
+ 	}
+-	for (unsigned int i = 0; i < topology->num_cpus; i++) {
++	for (unsigned int i = 0; i < topology->num_cpus && i < requested; i++) {
+ 		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
+ 		kern_return_t kr = processor_start(cpu->machProcessor);
+ 		if (kr != KERN_SUCCESS) {
+-			panic("SWEET CPU: cpu=%u processor_start failed: %d", i, kr);
++			/* 0230: never panic the boot on a secondary - log it and stop
++			 * starting further CPUs, so the boot still reaches userland. */
++			IOLog("SWEET CPU: cpu=%u processor_start failed: %d (continuing)\n", i, kr);
++			break;
+ 		}
+ 		/* processor_start() is asynchronous for secondaries in this XNU. */
+ 		nanoseconds_to_deadline(5 * NSEC_PER_SEC, &deadline);
+ 		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
+ 		    !sweet_cpu_signal_is_enabled(i)) {
+ 			if (mach_absolute_time() > deadline) {
+-				IOLog("SWEET CPU: cpu=%u mpidr=0x%x NOT alive after 5s\n",
++				IOLog("SWEET CPU: cpu=%u mpidr=0x%x NOT alive after 5s (continuing)\n",
+ 				    i, topology->cpus[i].phys_id);
+-				panic("SWEET CPU: cpu=%u startup timeout (reset/MMU/GIC/SGI)", i);
++				break;
+ 			}
+ 			IOSleep(1);
+ 		}
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 92f3e26..4472e52 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -44,10 +44,16 @@ const char * gIOKernelConfigTables =
+     "   {"
+     "     'IOClass'         = SweetCPU;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+-    "     'IONameMatch'     = 'qcom,kryo470';"
++    "     'IONameMatch'     = 'qcom,kryo';"
+     "     'IOProbeScore'    = 10000:32;"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetCPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,kryo470';"
++    "     'IOProbeScore'    = 9999:32;"
++    "   },"
++    "   {"
+     "     'IOClass'         = AppleKeyStore;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AppleKeyStore;"
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 89bc055..9b011af 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -146,6 +146,16 @@ sweet_early_display_commit(void)
+ 	if (!kagura_display_ready || !kagura_mdp_ctl) {
+ 		return;
+ 	}
++	/* 0230: publish the pixels. The alias is write-combining and we issue a
++	 * dsb below, but AppleCLCD::present() cleans its own writes, so if the
++	 * attributes differ at runtime every glyph stays in the cache and the panel
++	 * scans out stale memory. Cleaning the console band is cheap and makes the
++	 * two paths behave the same. */
++	if (early_fb_va_ok) {
++		extern void CleanPoC_DcacheRegion_Force(uintptr_t va, size_t len);
++		CleanPoC_DcacheRegion_Force((uintptr_t)(void *)EARLY_FB,
++		    (size_t)EARLY_HEIGHT * EARLY_STRIDE * 4u);
++	}
+ 	/* Exact shim kickoff: CTL0_FLUSH then CTL0_START, no MMIO reads. */
+ 	kagura_mdp_ctl[CTL0_FLUSH_OFF / 4] = CTL_FLUSH_CFG;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -781,11 +791,26 @@ sweet_early_panic(const char *fmt, va_list *args)
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/* 0230: set once the write-combining kernel VA alias is live, so cache
++ * maintenance is only attempted on a mapping that can safely take it. */
++static unsigned int early_fb_va_ok;
++
++void
++sweet_early_fb_repoint(volatile uint32_t *fb)
++{
++	if (fb == NULL) {
++		return;
++	}
++	early_fb = fb;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
+ void
+ sweet_early_relocate(uint64_t base)
+ {
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
+ 	early_fb = (volatile uint32_t *)(uintptr_t)base;
++	early_fb_va_ok = 1;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_mark(9, "kernel framebuffer VA live");
+ }
