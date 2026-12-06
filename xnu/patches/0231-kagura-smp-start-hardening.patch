@@ -1,0 +1,102 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 3daeace..8dc43d0 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -62,15 +62,29 @@ bool
+ SweetCPU::start(IOService *provider)
+ {
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
++	/* 0231: this used to hard-require both properties and return false with no
++	 * output, which is a silent SMP death - the exact failure mode we spent a
++	 * session chasing. `logical-cpu-id` is synthesised by
++	 * IOPlatformExpert.cpp, and `cpu-id` is the property the ADT actually
++	 * carries, so accept either. */
+ 	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
++	if (logical == NULL) {
++		logical = OSDynamicCast(OSNumber, provider->getProperty("cpu-id"));
++	}
+ 	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
+ 
+-	if (logical == NULL || reg == NULL || reg->getLength() != sizeof(uint32_t) ||
+-	    logical->unsigned32BitValue() >= topology->num_cpus) {
++	if (logical == NULL || logical->unsigned32BitValue() >= topology->num_cpus) {
++		IOLog("SWEET CPU: node %s has no usable cpu id (logical=%p count=%u)\n",
++		    provider->getName(), logical, topology->num_cpus);
+ 		return false;
+ 	}
+ 	const ml_topology_cpu_t *cpu = &topology->cpus[logical->unsigned32BitValue()];
+-	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
++	/* Only cross-check `reg` when it is actually a single cell; the ADT's
++	 * encoding is not guaranteed to be 4 bytes. */
++	if (reg != NULL && reg->getLength() == sizeof(uint32_t) &&
++	    *(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
++		IOLog("SWEET CPU: cpu=%u reg=%#x does not match topology phys_id=%#x\n",
++		    cpu->cpu_id, *(const uint32_t *)reg->getBytesNoCopy(), cpu->phys_id);
+ 		return false;
+ 	}
+ 	/* Sweet: Aff1 = core (0x000-0x500 A55, 0x600/0x700 A76).
+@@ -78,10 +92,15 @@ SweetCPU::start(IOService *provider)
+ 	bool sweet_mpidr = cpu->phys_id <= 0x700 && (cpu->phys_id & 0xff) == 0;
+ 	bool kagura_mpidr = cpu->phys_id == 0x0 || cpu->phys_id == 0x1 ||
+ 	    cpu->phys_id == 0x100 || cpu->phys_id == 0x101;
+-	if ((!sweet_mpidr && !kagura_mpidr) ||
+-	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
+-		panic("SMP CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
+-		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
++	if (!sweet_mpidr && !kagura_mpidr) {
++		/* 0231: an unexpected cluster layout must not kill the boot. */
++		IOLog("SWEET CPU: cpu=%u mpidr=0x%x outside the known set, skipping\n",
++		    cpu->cpu_id, cpu->phys_id);
++		return false;
++	}
++	if (topology->num_cpus > SWEET_SMP_MAX_CPUS) {
++		IOLog("SWEET CPU: topology has %u CPUs, limit %u\n",
++		    topology->num_cpus, SWEET_SMP_MAX_CPUS);
+ 	}
+ 	if (!IOCPU::start(provider)) {
+ 		return false;
+@@ -105,10 +124,12 @@ SweetCPU::start(IOService *provider)
+ 	perfmon_interrupt_handler_func pmi_handler = NULL;
+ 	kern_return_t result = ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler);
+ 	if (result != KERN_SUCCESS) {
+-		panic("SWEET CPU: ml_processor_register failed: %d", result);
++		/* 0231: log instead of panicking - one CPU is not worth the boot. */
++		IOLog("SWEET CPU: cpu=%u ml_processor_register failed: %d\n", cpu->cpu_id, result);
++		return false;
+ 	}
+ 	if (pmi_handler != NULL) {
+-		panic("SWEET CPU: PMI routing is not implemented");
++		IOLog("SWEET CPU: cpu=%u PMI routing not implemented, continuing\n", cpu->cpu_id);
+ 	}
+ 
+ 	registerService();
+@@ -151,16 +172,27 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 					IOLog("SWEET CPU: cpu=%u NOT registered (IOKit matching timeout)\n", i);
+ 				}
+ 			}
+-			panic("SWEET CPU: CPU registration timeout");
++			/* 0231: proceed with the CPUs that did register. */
++			IOLog("SWEET CPU: registration timeout, %u of %u registered\n",
++			    __atomic_load_n(&sweet_cpus_registered, __ATOMIC_ACQUIRE),
++			    topology->num_cpus);
++			break;
+ 		}
+ 		IOSleep(1);
+ 	}
+ 	/* The supplied ADT has cpu0 as the boot CPU and ascending A55 nodes. */
+ 	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
+-		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
++		/* 0231: report it, do not die on it. */
++		IOLog("SWEET CPU: boot cpu is id=%u mpidr=0x%x (expected 0/0)\n",
++		    topology->boot_cpu->cpu_id, topology->boot_cpu->phys_id);
+ 	}
+ 	for (unsigned int i = 0; i < topology->num_cpus && i < requested; i++) {
+ 		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
++		if (cpu == NULL) {
++			/* 0231: registration timed out for this slot. */
++			IOLog("SWEET CPU: cpu=%u never registered, not starting it\n", i);
++			continue;
++		}
+ 		kern_return_t kr = processor_start(cpu->machProcessor);
+ 		if (kr != KERN_SUCCESS) {
+ 			/* 0230: never panic the boot on a secondary - log it and stop
