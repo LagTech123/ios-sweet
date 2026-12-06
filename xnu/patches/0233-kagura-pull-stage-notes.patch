@@ -1,0 +1,47 @@
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 889889a..ee75110 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -223,6 +223,8 @@ sweet_early_clear_row(void)
+ /* 0232: the helper is defined next to the relocate code at the bottom of this
+  * file, but the console paths above call it, so declare it first. */
+ static void sweet_early_fb_clean(unsigned int first_row, unsigned int rows);
++/* 0233: stage marker for the pull renderer, so a death inside it is locatable. */
++static void sweet_pull_note(const char *what, unsigned int a, unsigned int b);
+ 
+ void
+ sweet_console_pull(void)
+@@ -354,11 +356,14 @@ sweet_console_pull(void)
+ 			sweet_log_append(hb, hn > 95 ? 95 : hn);
+ 		}
+ 	}
+-	sweet_early_fb_clean(0, PULL_ROWS + 1);
++	/* 0233: the whole-band clean (8.36 MB of dc cvac over a write-combining
++	 * mapping) is the prime suspect for the thread dying here. Dropped. */
++	sweet_pull_note("drawn", ticks, (unsigned int)total);
+ 	sweet_early_display_commit();
+ 	/* 0229: silence the push renderer only after this renderer has actually
+ 	 * painted. Previously the flag was set BEFORE the draw and never cleared,
+ 	 * so one bailing pull left the panel frozen for the rest of the boot. */
++	sweet_pull_note("committed", ticks, (unsigned int)total);
+ 	pull_active = 1;
+ }
+ 
+@@ -795,6 +800,17 @@ static unsigned int early_fb_va_ok;
+ /* 0232: publish only the rows that changed. commit() is called once per
+  * completed line by the push renderer, so a whole-band clean there cost ~8 MB
+  * of cache maintenance per log line. */
++static void
++sweet_pull_note(const char *what, unsigned int a, unsigned int b)
++{
++	extern void sweet_log_append(const char *c, int size);
++	char nb[96];
++	int nn = snprintf(nb, sizeof nb, "KAGURA PULL: %s a=%u b=%u\n", what, a, b);
++	if (nn > 0) {
++		sweet_log_append(nb, nn > 95 ? 95 : nn);
++	}
++}
++
+ static void
+ sweet_early_fb_clean(unsigned int first_row, unsigned int rows)
+ {
