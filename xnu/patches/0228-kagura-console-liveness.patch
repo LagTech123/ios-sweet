@@ -1,0 +1,46 @@
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index b364be6..a6a5996 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -225,6 +225,8 @@ sweet_console_pull(void)
+ {
+ 	static char buf[PULL_ROWS * PULL_COLS];
+ 	static char grid[PULL_ROWS * PULL_COLS];
++	static unsigned int ticks;
++	extern void sweet_log_append(const char *c, int size);
+ 	extern uint64_t sweet_log_position(void);
+ 	extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ 	extern void sweet_early_draw_console_to(const char *buf, unsigned int len,
+@@ -309,6 +311,32 @@ sweet_console_pull(void)
+ 	pull_active = 1;
+ 	sweet_early_draw_console_to(grid, (unsigned int)sizeof(grid), EARLY_FB,
+ 	    EARLY_STRIDE, PULL_COLS, PULL_ROWS);
++
++	/* 0228: liveness bar. The text grid only uses PULL_ROWS * 32 = 1888 of the
++	 * 1920 lines, so the band below it is free. Its width advances by one step
++	 * per tick: a bar that grows means this function keeps running AND the
++	 * panel keeps accepting commits. A bar frozen at its first width means the
++	 * thread stopped; no bar at all means the panel stopped taking frames. */
++	ticks++;
++	{
++		unsigned int w = (ticks % 60u + 1u) * (EARLY_WIDTH / 60u);
++		unsigned int y0 = PULL_ROWS * EARLY_CELL_H;
++		for (unsigned int y = 0; y < 24u; y++) {
++			volatile uint32_t *line = EARLY_FB + (y0 + y) * EARLY_STRIDE;
++			for (unsigned int x = 0; x < EARLY_WIDTH; x++) {
++				line[x] = (x < w) ? 0xffffffffu : 0xff000000u;
++			}
++		}
++	}
++	/* 0228: heartbeat into the ring, so the log records that this ran. */
++	if ((ticks % 10u) == 0u) {
++		char hb[96];
++		int hn = snprintf(hb, sizeof hb, "KAGURA LIVE: pull #%u total=%llu\n",
++		    ticks, (unsigned long long)total);
++		if (hn > 0) {
++			sweet_log_append(hb, hn > 95 ? 95 : hn);
++		}
++	}
+ 	sweet_early_display_commit();
+ }
+ 
