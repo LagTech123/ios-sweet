@@ -1,0 +1,53 @@
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index a6a5996..89bc055 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -233,6 +233,21 @@ sweet_console_pull(void)
+ 	    volatile uint32_t *fb, unsigned int stride_px, unsigned int cols,
+ 	    unsigned int rows);
+ 
++	/* 0229: record why the pull did or did not paint. Logged at ENTRY, before
++	 * any guard, so a renderer that bails every time still says so. The first
++	 * three calls are always logged, then every 10th. */
++	ticks++;
++	if (ticks <= 3u || (ticks % 10u) == 0u) {
++		char eb[112];
++		int en = snprintf(eb, sizeof eb,
++		    "KAGURA PULL: #%u dis=%d off=%d glyph=%d total=%llu\n",
++		    ticks, early_disabled ? 1 : 0, early_fb_off ? 1 : 0,
++		    sweet_console_glyphs_off() ? 1 : 0,
++		    (unsigned long long)sweet_log_position());
++		if (en > 0) {
++			sweet_log_append(eb, en > 111 ? 111 : en);
++		}
++	}
+ 	if (early_disabled || early_fb_off || sweet_console_glyphs_off()) {
+ 		return;
+ 	}
+@@ -308,7 +323,6 @@ sweet_console_pull(void)
+ 			}
+ 		}
+ 	}
+-	pull_active = 1;
+ 	sweet_early_draw_console_to(grid, (unsigned int)sizeof(grid), EARLY_FB,
+ 	    EARLY_STRIDE, PULL_COLS, PULL_ROWS);
+ 
+@@ -317,7 +331,6 @@ sweet_console_pull(void)
+ 	 * per tick: a bar that grows means this function keeps running AND the
+ 	 * panel keeps accepting commits. A bar frozen at its first width means the
+ 	 * thread stopped; no bar at all means the panel stopped taking frames. */
+-	ticks++;
+ 	{
+ 		unsigned int w = (ticks % 60u + 1u) * (EARLY_WIDTH / 60u);
+ 		unsigned int y0 = PULL_ROWS * EARLY_CELL_H;
+@@ -338,6 +351,10 @@ sweet_console_pull(void)
+ 		}
+ 	}
+ 	sweet_early_display_commit();
++	/* 0229: silence the push renderer only after this renderer has actually
++	 * painted. Previously the flag was set BEFORE the draw and never cleared,
++	 * so one bailing pull left the panel frozen for the rest of the boot. */
++	pull_active = 1;
+ }
+ 
+ void
