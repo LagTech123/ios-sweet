@@ -1,0 +1,147 @@
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -3871,6 +3871,80 @@
+ 	}
+ }
+ 
++/* 0254: name the port SpringBoard sends its display-services call to.
++ * Called from the mach_msg2 trap, where no lock is held. The name is looked up
++ * in the sender space under the space read lock; the port fields are read after
++ * the unlock, the same way the 0250 DEST block reads them. No right is taken or
++ * released, and nothing is printed while a lock is held. */
++static uint32_t kagura_peer_count;
++
++void
++kagura_peer_print(const char *tag, mach_port_name_t name, uint32_t id)
++{
++	ipc_space_t sp = current_space();
++	ipc_port_t port = IP_NULL;
++	ipc_space_t rspace = IS_NULL;
++	task_t rtask = TASK_NULL;
++	int pid = proc_selfpid();
++	int rpid = 0;
++	char pcomm[32] = {};
++	char rcomm[32] = {};
++	mach_port_rights_t srights = 0;
++	mach_port_mscount_t mscount = 0;
++	boolean_t in_space = FALSE;
++	boolean_t dead = FALSE;
++
++	if (name == MACH_PORT_NULL || kagura_peer_count >= 96) {
++		return;
++	}
++	kagura_peer_count++;
++
++	proc_name(pid, pcomm, sizeof(pcomm));
++	pcomm[sizeof(pcomm) - 1] = 0;
++
++	if (sp != IS_NULL) {
++		ipc_entry_t e;
++
++		is_read_lock(sp);
++		e = ipc_entry_lookup(sp, name);
++		if (e != IE_NULL && IO_VALID(e->ie_object) &&
++		    io_otype(e->ie_object) == IOT_PORT) {
++			port = ip_object_to_port(e->ie_object);
++		}
++		(void)e;
++		is_read_unlock(sp);
++	}
++
++	if (port != IP_NULL) {
++		srights = port->ip_srights;
++		mscount = port->ip_mscount;
++		dead = (srights == 0);
++		in_space = ip_in_a_space(port);
++		if (in_space) {
++			rspace = (ipc_space_t)ptrauth_strip(
++			    *(void **)&port->ip_receiver,
++			    ptrauth_key_process_independent_data);
++			if (rspace != IS_NULL) {
++				rtask = rspace->is_task;
++			}
++			if (rtask != TASK_NULL) {
++				extern int task_pid(task_t);
++
++				rpid = task_pid(rtask);
++				if (rpid > 0) {
++					proc_name(rpid, rcomm, sizeof(rcomm));
++					rcomm[sizeof(rcomm) - 1] = 0;
++				}
++			}
++		}
++	}
++
++	printf("KAGURA PEER %s: pid=%d comm=%s tid=%llu name=0x%x id=0x%x srights=%u mscount=%u recv_pid=%d recv_comm=%s in_space=%d dead=%d\n",
++	    tag, pid, pcomm, (unsigned long long)thread_tid(current_thread()),
++	    (unsigned int)name, id, (unsigned int)srights, (unsigned int)mscount,
++	    rpid, rcomm, (int)in_space, (int)dead);
++}
++
+ static mach_msg_return_t
+ ipc_kmsg_copyin_header(
+ 	ipc_kmsg_t              kmsg,
+@@ -6787,6 +6861,34 @@
+ 		    (unsigned int)ikm_header(kmsg)->msgh_id, rpid, rcomm);
+ 	}
+ 
++	/* 0254: did any message reach backboardd at all? space->is_task is
++	 * valid here and no lock is taken, so this is the delivery side of the
++	 * send that kagura_peer_print() names. The tid ties the line to the
++	 * sampler's "SMP backboardd tN ... tid <tid>" lines. */
++	if (space != NULL && space->is_task != NULL) {
++		static uint32_t kagura_bgot_count;
++		extern int task_pid(task_t);
++		extern void proc_name(int pid, char *buf, int size);
++		char kbcomm[32] = {};
++		int kbpid;
++
++		if (kagura_bgot_count < 64) {
++			kbpid = task_pid(space->is_task);
++			if (kbpid > 0) {
++				proc_name(kbpid, kbcomm, sizeof(kbcomm));
++				kbcomm[sizeof(kbcomm) - 1] = 0;
++				if (strcmp(kbcomm, "backboardd") == 0) {
++					mach_msg_header_t *kh = ikm_header(kmsg);
++
++					kagura_bgot_count++;
++					printf("KAGURA BBD GOT: pid=%d tid=%llu id=0x%x size=%u\n",
++					    kbpid, (unsigned long long)thread_tid(current_thread()),
++					    (unsigned int)kh->msgh_id, (unsigned int)kh->msgh_size);
++				}
++			}
++		}
++	}
++
+ 	/* 0250: first bytes of every message copied out to SpringBoard - i.e.
+ 	 * what actually arrived on its reply port. 0220/0243 only named the
+ 	 * receiver of selected ids. Nothing is locked here (see the header
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -1378,6 +1378,9 @@
+  * passed to mach_msg_trap_receive(), so they are honored downstream.
+  * Distinct marker KAGURA SBXPC TIMEOUT: shows exactly which call was cut off. */
+ static uint32_t kagura_sbxpc_timeout_ms = 30000;
++
++/* 0254: peer-name helper, defined in osfmk/ipc/ipc_kmsg.c */
++extern void kagura_peer_print(const char *tag, mach_port_name_t name, uint32_t id);
+ static uint32_t kagura_sbxpc_budget = 512;
+ static char kagura_sbxpc_skip_ids[128];
+ 
+@@ -1518,6 +1521,7 @@
+ 		    sb_remote, sb_local, sb_id, (unsigned int)args->option,
+ 		    (unsigned int)args->timeout,
+ 		    (unsigned int)kagura_sbxpc_timeout_ms);
++		kagura_peer_print("SEND32", (mach_port_name_t)sb_remote, sb_id);
+ 		option32 |= MACH_RCV_TIMEOUT;
+ 		msg_timeout = (mach_msg_timeout_t)kagura_sbxpc_timeout_ms;
+ 	}
+@@ -1676,6 +1680,8 @@
+ 		    (unsigned long long)args->options,
+ 		    (unsigned int)args->timeout,
+ 		    (unsigned int)kagura_sbxpc_timeout_ms);
++		kagura_peer_print("SEND64", (mach_port_name_t)(uint32_t)args->msgh_remote_and_local_port,
++		    (uint32_t)(args->msgh_voucher_and_id >> 32));
+ 		option64 |= MACH64_RCV_TIMEOUT;
+ 		msg_timeout = (mach_msg_timeout_t)kagura_sbxpc_timeout_ms;
+ 	}
