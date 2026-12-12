@@ -1,0 +1,38 @@
+diff --git a/bsd/dev/kagura_emmc.c b/bsd/dev/kagura_emmc.c
+index 123b63b..3c676f1 100644
+--- a/bsd/dev/kagura_emmc.c
++++ b/bsd/dev/kagura_emmc.c
+@@ -1050,6 +1050,9 @@ static int kagura_cam_pressed;
+ static int kagura_cam_ticks;
+ static int kagura_spmi_state;   /* 0 untried, 1 ready, -1 unavailable */
+ static int kagura_cam_quiet;    /* stop retrying after a hard failure */
++/* 0242: SPMI camera-key polling has never completed on this hardware and
++ * kills the log thread at tick 16. Off unless `sweetspmi=1`. */
++static int kagura_cam_enabled;
+ /* 0237: the grid repaint is off unless `sweetpull=1`. */
+ static int kagura_pull_on;
+ 
+@@ -1087,7 +1090,8 @@ kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (kagura_cam_ticks < 1000000) {
+ 			kagura_cam_ticks++;
+ 		}
+-		if (kagura_cam_ticks > KAGURA_CAMKEY_ARM_TICKS && !kagura_cam_quiet) {
++		if (kagura_cam_enabled && kagura_cam_ticks > KAGURA_CAMKEY_ARM_TICKS &&
++		    !kagura_cam_quiet) {
+ 			uint8_t stat = 0;
+ 			if (kagura_spmi_state == 0) {
+ 				kagura_spmi_state = (sweet_spmi_init() == 0) ? 1 : -1;
+@@ -1231,6 +1235,13 @@ kagura_slog_start(void)
+ 			printf("KAGURA SLOG: grid repaint %s (sweetpull=%u)\n",
+ 			    kagura_pull_on ? "on" : "off", pull);
+ 		}
++		{
++			uint32_t spmi = 0;
++			(void)PE_parse_boot_argn("sweetspmi", &spmi, sizeof(spmi));
++			kagura_cam_enabled = spmi ? 1 : 0;
++			printf("KAGURA SLOG: camera key %s (sweetspmi=%u)\n",
++			    kagura_cam_enabled ? "on" : "off", spmi);
++		}
+ 		printf("KAGURA SLOG: mdp kick %s (sweetpullkick=%u)\n",
+ 		    sweet_pull_kick ? "on" : "off", kick);
+ 	}
