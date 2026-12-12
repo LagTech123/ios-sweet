@@ -1,0 +1,48 @@
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 5c60ee1..949ad10 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -408,8 +408,13 @@ sweet_early_fb_putc(char c)
+ {
+ 	/* 0122: glyph-only path.  FB uses the TTBR1 high alias (0121), so
+ 	 * glyphs keep flowing after TTBR0 is gone (IOWatchdog et al.). */
+-	if (early_disabled || early_fb_off || pull_active ||
+-	    sweet_console_glyphs_off()) {
++	/* 0239: a panic must reach the panel. This is a command-mode panel that
++	 * holds its last GRAM frame, so if these guards silence the renderer the
++	 * machine halts showing the last boot line and a panic is indistinguishable
++	 * from a frozen display. */
++	if (!early_panicking &&
++	    (early_disabled || early_fb_off || pull_active ||
++	    sweet_console_glyphs_off())) {
+ 		return;
+ 	}
+ 	if (!early_started) {
+@@ -806,6 +811,27 @@ sweet_early_panic(const char *fmt, va_list *args)
+ 	_doprnt(fmt, &copy, sweet_early_pstore_putc, 16);
+ 	va_end(copy);
+ 	sweet_early_pstore_putc('\n');
++
++	/* 0239: draw the same text on the panel. early_panicking is set above and
++	 * sweet_early_fb_putc ignores its guards while it is set, so neither
++	 * early_disabled nor pull_active can silence this. The commit also
++	 * re-arms PP0 autorefresh, so the frame stays up instead of sitting in
++	 * GRAM unread. */
++	sweet_early_fb_putc('\n');
++	{
++		const char *tag = "KAGURA PANIC: ";
++		while (*tag != '\0') {
++			sweet_early_fb_putc(*tag++);
++		}
++	}
++	{
++		va_list lcd;
++		va_copy(lcd, *args);
++		_doprnt(fmt, &lcd, sweet_early_fb_putc, 16);
++		va_end(lcd);
++	}
++	sweet_early_fb_putc('\n');
++	sweet_early_display_commit();
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
