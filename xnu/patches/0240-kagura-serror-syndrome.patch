@@ -1,0 +1,37 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 24f1abc..81947dc 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -394,8 +394,11 @@ __dead2 __unused
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint32_t esr, vm_offset_t far)
+ {
+-#pragma unused (state, esr, far)
+-	panic_plain("Unhandled implementation specific error\n");
++#pragma unused (state)
++	/* 0240: the old message discarded esr and far, leaving no clue at all
++	 * about which device raised the error on this bare-metal port. */
++	panic_plain("Unhandled implementation specific error esr=0x%08x far=0x%016lx\n",
++	    esr, (unsigned long)far);
+ }
+ 
+ #if CONFIG_KERNEL_INTEGRITY
+@@ -456,6 +459,18 @@ arm64_platform_error(arm_saved_state_t *state, uint32_t esr, vm_offset_t far, pl
+ 	} else if (cdp->platform_error_handler != NULL) {
+ 		cdp->platform_error_handler(cdp->cpu_id, far);
+ 	} else {
++		/* 0240: this port has no IOKit platform provider, so
++		 * PE_handle_platform_error() always returns false and there is no
++		 * registered platform_error_handler either. Every SError therefore
++		 * reached the generic panic. An asynchronous (imprecise) SError from
++		 * a peripheral we have no driver for must not kill a boot that has
++		 * already reached userland: log the syndrome and carry on. Precise
++		 * errors still panic, now with their ESR and FAR. */
++		kprintf("KAGURA SLEH: platform error src=%d esr=0x%08x far=0x%016lx\n",
++		    (int)source, esr, (unsigned long)far);
++		if (source == PLAT_ERR_SRC_ASYNC) {
++			return;
++		}
+ 		arm64_implementation_specific_error(state, esr, far);
+ 	}
+ }
