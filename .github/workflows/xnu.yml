@@ -41,7 +41,7 @@ jobs:
   build:
     # macos-15-intel still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
     # (Xcode 16 iig emits IORPC.kernelContent, which this xnu lacks). 0234 proved it:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -154,7 +154,7 @@ jobs:
   uicache:
     # Registered via xnu.yml on main; runs only when explicitly requested.
     if: ${{ inputs.build_uicache == true }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
