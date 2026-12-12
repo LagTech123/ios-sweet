@@ -1,0 +1,58 @@
+diff --git a/bsd/kern/mcache.c b/bsd/kern/mcache.c
+index 82855fd..23f0744 100644
+--- a/bsd/kern/mcache.c
++++ b/bsd/kern/mcache.c
+@@ -186,8 +186,22 @@ mcache_init(void)
+ 
+ 	sweet_early_mark(102, "mcache_init: before ml_wait_max_cpus");
+ #if defined(SWEET)
+-	/* 0121: ml_wait_max_cpus() wedges with cpus=1 (same stall as kperf). */
+-	ncpu = 1;
++	/* 0121: ml_wait_max_cpus() wedges with cpus=1 (same stall as kperf).
++	 * 0238: hardcoding 1 was only correct while there was one core. With the
++	 * qcom,kryo match fixed CPU1 runs, and a one-entry per-CPU array made it
++	 * index past the end - the assertion in mcache_cpu_refill fired on cpu 1.
++	 * ml_get_cpu_count() reads the parsed topology and does not wait, so it
++	 * cannot wedge. Clamped so a bogus 0 cannot zero-size the array. */
++	{
++		extern unsigned int ml_get_cpu_count(void);
++		ncpu = (int)ml_get_cpu_count();
++		if (ncpu < 1) {
++			ncpu = 1;
++		}
++		if (ncpu > 64) {
++			ncpu = 64;
++		}
++	}
+ #else
+ 	ncpu = ml_wait_max_cpus();
+ #endif
+diff --git a/bsd/kern/uipc_mbuf.c b/bsd/kern/uipc_mbuf.c
+index 59610bc..43a80c4 100644
+--- a/bsd/kern/uipc_mbuf.c
++++ b/bsd/kern/uipc_mbuf.c
+@@ -1716,8 +1716,22 @@ mbinit(void)
+ 	 */
+ 	sweet_early_mark(120, "mbinit: before ml_wait_max_cpus");
+ #if defined(SWEET)
+-	/* 0123: same wedge as kperf_init_early()/mcache_init(); cpus=1. */
+-	ncpu = 1;
++	/* 0123: ml_wait_max_cpus() wedges with cpus=1 (same wedge as kperf_init_early()/mcache_init()).
++	 * 0238: hardcoding 1 was only correct while there was one core. With the
++	 * qcom,kryo match fixed CPU1 runs, and a one-entry per-CPU array made it
++	 * index past the end - the assertion in mcache_cpu_refill fired on cpu 1.
++	 * ml_get_cpu_count() reads the parsed topology and does not wait, so it
++	 * cannot wedge. Clamped so a bogus 0 cannot zero-size the array. */
++	{
++		extern unsigned int ml_get_cpu_count(void);
++		ncpu = (int)ml_get_cpu_count();
++		if (ncpu < 1) {
++			ncpu = 1;
++		}
++		if (ncpu > 64) {
++			ncpu = 64;
++		}
++	}
+ #else
+ 	ncpu = ml_wait_max_cpus();
+ #endif
