@@ -1,6 +1,6 @@
 --- a/osfmk/ipc/ipc_kmsg.c
 +++ b/osfmk/ipc/ipc_kmsg.c
-@@ -3871,6 +3871,80 @@
+@@ -3871,6 +3871,81 @@
  	}
  }
  
@@ -14,6 +14,9 @@
 +void
 +kagura_peer_print(const char *tag, mach_port_name_t name, uint32_t id)
 +{
++	extern int proc_selfpid(void);
++	extern void proc_name(int pid, char *buf, int size);
++	extern int task_pid(task_t);
 +	ipc_space_t sp = current_space();
 +	ipc_port_t port = IP_NULL;
 +	ipc_space_t rspace = IS_NULL;
@@ -61,8 +64,6 @@
 +				rtask = rspace->is_task;
 +			}
 +			if (rtask != TASK_NULL) {
-+				extern int task_pid(task_t);
-+
 +				rpid = task_pid(rtask);
 +				if (rpid > 0) {
 +					proc_name(rpid, rcomm, sizeof(rcomm));
@@ -81,7 +82,7 @@
  static mach_msg_return_t
  ipc_kmsg_copyin_header(
  	ipc_kmsg_t              kmsg,
-@@ -6787,6 +6861,34 @@
+@@ -6787,6 +6862,34 @@
  		    (unsigned int)ikm_header(kmsg)->msgh_id, rpid, rcomm);
  	}
  
