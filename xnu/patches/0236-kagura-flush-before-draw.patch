@@ -1,0 +1,96 @@
+diff --git a/bsd/dev/kagura_emmc.c b/bsd/dev/kagura_emmc.c
+index 538aa0f..ba99ffb 100644
+--- a/bsd/dev/kagura_emmc.c
++++ b/bsd/dev/kagura_emmc.c
+@@ -1061,13 +1061,22 @@ kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
+ 	    (unsigned long long)base, KAGURA_SLOG_RING_SECTS * KEMMC_SECTOR / 1024);
+ 	for (;;) {
+ 		(void)tsleep(&kagura_slog_chan, PZERO, "kaguraslog", hz);
+-		/* 0230: re-kick the MDP every second no matter what the renderer does.
+-		 * A command-mode panel holds the last frame in its own GRAM when the
+-		 * scanout stalls, which looks exactly like a frozen renderer. */
+-		sweet_early_display_commit();
+-		/* 0227: 1 Hz pull render. Read the last screenful out of the ring and
+-		 * repaint every cell, so the panel can never drift from the log. */
+-		sweet_console_pull();
++		/* 0236: the ring is written FIRST, before anything is drawn. It used to
++		 * be written last, so a hang in the renderer also stopped the log - and
++		 * every failed boot therefore ended with a truncated ring that could not
++		 * tell "this thread died" apart from "the machine died". The tick marker
++		 * goes in before the flush, so the on-disk ring always records how far
++		 * this thread actually got. */
++		{
++			char tb[96];
++			int tn = snprintf(tb, sizeof tb,
++			    "KAGURA SLOG: tick %llu total=%llu\n",
++			    (unsigned long long)(seq + 1),
++			    (unsigned long long)sweet_log_position());
++			if (tn > 0) {
++				kagura_ring_note(tb, tn);
++			}
++		}
+ 		/* 0226: camera (snapshot) button toggles the on-screen console.
+ 		 * PM8994 GPIO4, active low. Polled at 1 Hz, armed only after a
+ 		 * released sample and never before KAGURA_CAMKEY_ARM_TICKS seconds,
+@@ -1182,6 +1191,16 @@ kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
+ 			return;
+ 		}
+ 		flushed = total;
++
++		/* 0236: draw last. If any of this hangs, the ring above is already on
++		 * disk and the tick marker says which tick we were on. */
++		/* 0230: re-kick the MDP every second no matter what the renderer does.
++		 * A command-mode panel holds the last frame in its own GRAM when the
++		 * scanout stalls, which looks exactly like a frozen renderer. */
++		sweet_early_display_commit();
++		/* 0227: 1 Hz pull render. Read the last screenful out of the ring and
++		 * repaint every cell, so the panel can never drift from the log. */
++		sweet_console_pull();
+ 	}
+ }
+ 
+@@ -1192,6 +1211,16 @@ kagura_slog_start(void)
+ 	thread_t thread;
+ 
+ 	(void)PE_parse_boot_argn("sweetlog", &on, sizeof(on));
++	{
++		/* 0236: let one boot draw without kicking the MDP, so we can tell a
++		 * bus hang from a pixel-write problem without a rebuild. */
++		extern int sweet_pull_kick;
++		uint32_t kick = 1;
++		(void)PE_parse_boot_argn("sweetpullkick", &kick, sizeof(kick));
++		sweet_pull_kick = kick ? 1 : 0;
++		printf("KAGURA SLOG: mdp kick %s (sweetpullkick=%u)\n",
++		    sweet_pull_kick ? "on" : "off", kick);
++	}
+ 	if (!on || !kemmc_writable || strcmp(kemmc_partition_name, "userdata")) {
+ 		return;
+ 	}
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 4f95ae9..1e66920 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -122,6 +122,8 @@ sweet_early_set_pstore(uint64_t base)
+ #define PP0_AUTOREFRESH_ON  0x80000001U
+ 
+ static volatile uint32_t *kagura_mdp_ctl;
++/* 0236: set from the `sweetpullkick` boot arg in kagura_emmc.c. Default on. */
++int sweet_pull_kick = 1;
+ static volatile uint32_t *kagura_mdp_pp;
+ static unsigned int kagura_display_ready;
+ 
+@@ -358,7 +360,13 @@ sweet_console_pull(void)
+ 	if (ticks <= 3u || (ticks % 10u) == 0u) {
+ 		sweet_pull_note("drawn", ticks, (unsigned int)total);
+ 	}
+-	sweet_early_display_commit();
++	/* 0236: the kick is switchable. AppleCLCD owns these same CTL registers
++	 * once it attaches, and AGENTS.md warns that raw MDSS/MDP access can hang
++	 * the bus - so if a stalled `dsb sy` is what kills this thread, we need to
++	 * be able to boot without it. */
++	if (sweet_pull_kick) {
++		sweet_early_display_commit();
++	}
+ 	/* 0229: silence the push renderer only after this renderer has actually
+ 	 * painted. Previously the flag was set BEFORE the draw and never cleared,
+ 	 * so one bailing pull left the panel frozen for the rest of the boot. */
