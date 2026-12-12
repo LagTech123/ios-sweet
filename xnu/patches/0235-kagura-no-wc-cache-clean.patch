@@ -1,0 +1,42 @@
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index d7512bf..4f95ae9 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -220,9 +220,6 @@ sweet_early_clear_row(void)
+  * Cost is one full screen of uncached stores per tick (~2M), which is ~30 ms
+  * on this core at 1 Hz.
+  */
+-/* 0232: the helper is defined next to the relocate code at the bottom of this
+- * file, but the console paths above call it, so declare it first. */
+-static void sweet_early_fb_clean(unsigned int first_row, unsigned int rows);
+ /* 0233: stage marker for the pull renderer, so a death inside it is locatable. */
+ static void sweet_pull_note(const char *what, unsigned int a, unsigned int b);
+ 
+@@ -411,8 +408,6 @@ sweet_early_fb_putc(char c)
+ 		early_row = (early_row + 1) % EARLY_ROWS;
+ 		sweet_early_clear_row();
+ 		/* 0110: push the completed line to the command-mode panel. */
+-		/* 0232: the row that just finished is the one before the cursor. */
+-		sweet_early_fb_clean((early_row + EARLY_ROWS - 1) % EARLY_ROWS, 2);
+ 		sweet_early_display_commit();
+ 		if (c == '\n') {
+ 			return;
+@@ -815,18 +810,6 @@ sweet_pull_note(const char *what, unsigned int a, unsigned int b)
+ 	}
+ }
+ 
+-static void
+-sweet_early_fb_clean(unsigned int first_row, unsigned int rows)
+-{
+-	if (!early_fb_va_ok || rows == 0) {
+-		return;
+-	}
+-	extern void CleanPoC_DcacheRegion_Force(uintptr_t va, size_t len);
+-	CleanPoC_DcacheRegion_Force(
+-	    (uintptr_t)(void *)&EARLY_FB[first_row * EARLY_CELL_H * EARLY_STRIDE],
+-	    (size_t)rows * EARLY_CELL_H * EARLY_STRIDE * 4u);
+-}
+-
+ void
+ sweet_early_fb_repoint(volatile uint32_t *fb)
+ {
