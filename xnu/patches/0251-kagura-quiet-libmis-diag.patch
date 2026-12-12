@@ -1,0 +1,80 @@
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -3856,6 +3856,21 @@
+  *			(Either KERN_INVALID_NAME or KERN_INVALID_RIGHT.)
+  */
+ 
++/* 0251: only the libmis MIG ids SpringBoard loops on. Everything else
++ * stays silent so the panel is not flooded with console text. */
++static bool
++kagura_dest_wanted(uint32_t id)
++{
++	switch (id) {
++	case 0xaf2: case 0xafa: case 0xaf9: case 0xaf6:
++	case 0xb3d: case 0xb40: case 0xb35: case 0xb31:
++	case 0xb2e: case 0xb49: case 0xcd:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static mach_msg_return_t
+ ipc_kmsg_copyin_header(
+ 	ipc_kmsg_t              kmsg,
+@@ -4201,7 +4216,8 @@
+ 	dport = ip_object_to_port(dest_port);
+ 	/* 0250: resolve the receiver task while no IPC lock is held here
+ 	 * (the port lock is taken at ip_mq_lock(dport) below). */
+-	if (dport != IP_NULL && kagura_dest_count < 256 &&
++	if (dport != IP_NULL && kagura_dest_count < 80 &&
++	    kagura_dest_wanted(msg->msgh_id) &&
+ 	    (*option64p & (MACH64_SEND_MSG | MACH64_RCV_MSG)) ==
+ 	    (MACH64_SEND_MSG | MACH64_RCV_MSG)) {
+ 		char kdname[32] = {};
+@@ -4379,6 +4395,20 @@
+ 		    (unsigned long long)thread_tid(current_thread()),
+ 		    (unsigned int)msg->msgh_id, (unsigned int)kagura_dest_name,
+ 		    kdrpid, kdrcomm);
++		{
++			mach_msg_header_t *rq = msg;
++			size_t rn = rq->msgh_size, ri;
++
++			if (rn > 64)
++				rn = 64;
++			if (rn >= 24) {
++				printf("KAGURA REQ: id=0x%x bytes:",
++				    (unsigned int)rq->msgh_id);
++				for (ri = 0; ri < rn; ri++)
++					printf(" %02x", (unsigned char)((char *)rq)[ri]);
++				printf("\n");
++			}
++		}
+ 	}
+ 
+ 	/* 0220: MIG replies carry msgh_id + 100, so a reply to 0x2d50 is
+@@ -6766,18 +6796,19 @@
+ 		extern int task_pid(task_t);
+ 		extern void proc_name(int pid, char *buf, int size);
+ 		char kscomm[32] = {};
+-		char kbuf[32] = {};
++		char kbuf[96] = {};
+ 		int kspid;
+ 		size_t kn, ki;
+ 
+-		if (kagura_rply_count < 256) {
++		if (kagura_rply_count < 40) {
+ 			kspid = task_pid(space->is_task);
+ 			if (kspid > 0) {
+ 				proc_name(kspid, kscomm, sizeof(kscomm));
+ 				kscomm[sizeof(kscomm) - 1] = 0;
+-				if (strcmp(kscomm, "SpringBoard") == 0) {
+-					mach_msg_header_t *kh = ikm_header(kmsg);
+-
++				mach_msg_header_t *kh = ikm_header(kmsg);
++
++				if (strcmp(kscomm, "SpringBoard") == 0 &&
++				    kh->msgh_id >= 0xb50 && kh->msgh_id <= 0xbbf) {
+ 					kn = kh->msgh_size;
+ 					if (kn > sizeof(kbuf))
+ 						kn = sizeof(kbuf);
