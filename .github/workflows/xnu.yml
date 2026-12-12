@@ -41,7 +41,7 @@ jobs:
   build:
     # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
     # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -72,7 +72,8 @@ jobs:
           done
           if ! command -v gum >/dev/null 2>&1; then
             GUM_VER=0.16.0
-            if ! curl -fsSL "https://github.com/charmbracelet/gum/releases/download/v${GUM_VER}/gum_${GUM_VER}_Darwin_x86_64.tar.gz" \
+            case "$(uname -m)" in arm64) GUM_ARCH=arm64;; *) GUM_ARCH=x86_64;; esac
+            if ! curl -fsSL "https://github.com/charmbracelet/gum/releases/download/v${GUM_VER}/gum_${GUM_VER}_Darwin_${GUM_ARCH}.tar.gz" \
                  | sudo tar xz -C /usr/local/bin gum; then
               echo "gum prebuilt unavailable, falling back to brew"
               brew install gum
@@ -89,6 +90,10 @@ jobs:
           sudo xcode-select -s "$XC"
           xcodebuild -version
           xcrun --find iig
+          # The xnu-8796 IORPC ABI needs Xcode 15's iig. Xcode 16 emits
+          # IORPC.kernelContent, which this xnu lacks, so record which one ran.
+          echo "chosen Xcode: $XC"
+          iig 2>&1 | head -3 || true
 
       - name: Build
         working-directory: dxb
@@ -149,7 +154,7 @@ jobs:
   uicache:
     # Registered via xnu.yml on main; runs only when explicitly requested.
     if: ${{ inputs.build_uicache == true }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
