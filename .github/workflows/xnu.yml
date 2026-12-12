@@ -63,7 +63,22 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          # Only install what is missing. `gum` is a Go program, so `brew install gum`
+          # drags in a from-source Go bootstrap on this Tier 3 runner (~15 min of
+          # ./make.bash for a cosmetic CLI formatter). Take the prebuilt binary.
+          for p in jq bash cmake ninja; do
+            brew list --versions "$p" >/dev/null 2>&1 || brew install "$p"
+          done
+          if ! command -v gum >/dev/null 2>&1; then
+            GUM_VER=0.16.0
+            if ! curl -fsSL "https://github.com/charmbracelet/gum/releases/download/v${GUM_VER}/gum_${GUM_VER}_Darwin_x86_64.tar.gz" \
+                 | sudo tar xz -C /usr/local/bin gum; then
+              echo "gum prebuilt unavailable, falling back to brew"
+              brew install gum
+            fi
+          fi
+          gum --version || true
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
