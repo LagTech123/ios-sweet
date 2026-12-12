@@ -1,0 +1,71 @@
+diff --git a/bsd/dev/kagura_emmc.c b/bsd/dev/kagura_emmc.c
+index ba99ffb..123b63b 100644
+--- a/bsd/dev/kagura_emmc.c
++++ b/bsd/dev/kagura_emmc.c
+@@ -1050,6 +1050,8 @@ static int kagura_cam_pressed;
+ static int kagura_cam_ticks;
+ static int kagura_spmi_state;   /* 0 untried, 1 ready, -1 unavailable */
+ static int kagura_cam_quiet;    /* stop retrying after a hard failure */
++/* 0237: the grid repaint is off unless `sweetpull=1`. */
++static int kagura_pull_on;
+ 
+ static void
+ kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -1194,13 +1196,17 @@ kagura_slog_thread(__unused void *arg, __unused wait_result_t wr)
+ 
+ 		/* 0236: draw last. If any of this hangs, the ring above is already on
+ 		 * disk and the tick marker says which tick we were on. */
+-		/* 0230: re-kick the MDP every second no matter what the renderer does.
+-		 * A command-mode panel holds the last frame in its own GRAM when the
+-		 * scanout stalls, which looks exactly like a frozen renderer. */
++		/* 0230: re-kick the MDP every second no matter what the renderer does. */
+ 		sweet_early_display_commit();
+-		/* 0227: 1 Hz pull render. Read the last screenful out of the ring and
+-		 * repaint every cell, so the panel can never drift from the log. */
+-		sweet_console_pull();
++		/* 0237: the grid repaint is off by default. With autorefresh re-armed
++		 * by the commit above, the panel rescans the framebuffer continuously
++		 * and the push renderer's per-line draws are already visible - so the
++		 * pull's whole-screen repaint and cell blanking buy nothing, and this
++		 * call is the one thing that has killed this thread in every build
++		 * where it ran. `sweetpull=1` brings it back. */
++		if (kagura_pull_on) {
++			sweet_console_pull();
++		}
+ 	}
+ }
+ 
+@@ -1218,6 +1224,13 @@ kagura_slog_start(void)
+ 		uint32_t kick = 1;
+ 		(void)PE_parse_boot_argn("sweetpullkick", &kick, sizeof(kick));
+ 		sweet_pull_kick = kick ? 1 : 0;
++		{
++			uint32_t pull = 0;
++			(void)PE_parse_boot_argn("sweetpull", &pull, sizeof(pull));
++			kagura_pull_on = pull ? 1 : 0;
++			printf("KAGURA SLOG: grid repaint %s (sweetpull=%u)\n",
++			    kagura_pull_on ? "on" : "off", pull);
++		}
+ 		printf("KAGURA SLOG: mdp kick %s (sweetpullkick=%u)\n",
+ 		    sweet_pull_kick ? "on" : "off", kick);
+ 	}
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 1e66920..5c60ee1 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -148,6 +148,15 @@ sweet_early_display_commit(void)
+ 	if (!kagura_display_ready || !kagura_mdp_ctl) {
+ 		return;
+ 	}
++	/* 0237: re-arm PP0 autorefresh on every commit. The shim sets it once and
++	 * the image then stays up with no help from the host - but AppleCLCD
++	 * reprograms the MDP pipeline when it attaches, and this panel is
++	 * command-mode, so once autorefresh is gone the panel holds its last GRAM
++	 * frame forever and FLUSH/START alone can never make the image move again.
++	 * Write-only register: no MDSS read, so no bus-hang risk. */
++	if (kagura_mdp_pp) {
++		kagura_mdp_pp[PP0_AUTOREFRESH_OFF / 4] = PP0_AUTOREFRESH_ON;
++	}
+ 	/* Exact shim kickoff: CTL0_FLUSH then CTL0_START, no MMIO reads. */
+ 	kagura_mdp_ctl[CTL0_FLUSH_OFF / 4] = CTL_FLUSH_CFG;
+ 	__asm__ volatile("dsb sy" ::: "memory");
