@@ -1,0 +1,162 @@
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -6505,6 +6505,133 @@
+ 	return send_size;
+ }
+ 
++/* 0243: what the 0220 receive trace should look at. Parsed lazily, so a boot
++ * that never sets these boot-args costs one test per message and nothing else.
++ * Kept deliberately lock-free: this runs in ipc_kmsg_copyout(), which holds
++ * nothing, and it only ever reads. */
++static char kagura_rcv_ids[128];
++static char kagura_rcv_comm[128];
++static boolean_t kagura_rcv_inited;
++static uint32_t kagura_rcv_printed;
++
++extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr,
++    int max_arg);
++
++static uint32_t
++kagura_rcv_hex(const char *p, size_t len)
++{
++	uint32_t v = 0;
++	size_t i = 0;
++
++	if (len >= 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
++		i = 2;
++	}
++	for (; i < len; i++) {
++		char c = p[i];
++		uint32_t d;
++
++		if (c >= '0' && c <= '9') {
++			d = (uint32_t)(c - '0');
++		} else if (c >= 'a' && c <= 'f') {
++			d = (uint32_t)(c - 'a') + 10;
++		} else if (c >= 'A' && c <= 'F') {
++			d = (uint32_t)(c - 'A') + 10;
++		} else {
++			break;
++		}
++		v = (v << 4) | d;
++	}
++	return v;
++}
++
++static boolean_t
++kagura_rcv_id_listed(uint32_t id)
++{
++	const char *t = kagura_rcv_ids;
++
++	if (t[0] == '\0' || t[0] == '-') {
++		return FALSE;
++	}
++	for (;;) {
++		const char *end = strchr(t, ',');
++		size_t len = (end != NULL) ? (size_t)(end - t) : strlen(t);
++
++		if (len > 0 && kagura_rcv_hex(t, len) == id) {
++			return TRUE;
++		}
++		if (end == NULL) {
++			return FALSE;
++		}
++		t = end + 1;
++	}
++}
++
++static boolean_t
++kagura_rcv_comm_listed(const char *name)
++{
++	const char *t = kagura_rcv_comm;
++	size_t n = strlen(name);
++
++	if (t[0] == '\0' || n == 0) {
++		return FALSE;
++	}
++	for (;;) {
++		const char *end = strchr(t, ',');
++		size_t len = (end != NULL) ? (size_t)(end - t) : strlen(t);
++
++		if (len == n && strncmp(t, name, n) == 0) {
++			return TRUE;
++		}
++		if (end == NULL) {
++			return FALSE;
++		}
++		t = end + 1;
++	}
++}
++
++static boolean_t
++kagura_rcv_wanted(uint32_t id, ipc_space_t space)
++{
++	extern int task_pid(task_t);
++	extern void proc_name(int pid, char *buf, int size);
++	char rcomm[32] = {};
++	int rpid;
++
++	if (!kagura_rcv_inited) {
++		kagura_rcv_inited = TRUE;
++		if (!PE_parse_boot_argn("kagura_rcv_ids", kagura_rcv_ids,
++		    sizeof(kagura_rcv_ids))) {
++			strlcpy(kagura_rcv_ids, "0x2d50", sizeof(kagura_rcv_ids));
++		}
++		(void)PE_parse_boot_argn("kagura_rcv_comm", kagura_rcv_comm,
++		    sizeof(kagura_rcv_comm));
++	}
++	if (kagura_rcv_printed >= 256) {
++		return FALSE;
++	}
++	if (kagura_rcv_id_listed(id)) {
++		kagura_rcv_printed++;
++		return TRUE;
++	}
++	if (kagura_rcv_comm[0] == '\0' || kagura_rcv_comm[0] == '-') {
++		return FALSE;
++	}
++	if (space == NULL || space->is_task == NULL) {
++		return FALSE;
++	}
++	rpid = task_pid(space->is_task);
++	if (rpid <= 0) {
++		return FALSE;
++	}
++	proc_name(rpid, rcomm, sizeof(rcomm));
++	rcomm[sizeof(rcomm) - 1] = 0;
++	if (kagura_rcv_comm_listed(rcomm)) {
++		kagura_rcv_printed++;
++		return TRUE;
++	}
++	return FALSE;
++}
++
+ /*
+  *	Routine:	ipc_kmsg_copyout
+  *	Purpose:
+@@ -6534,8 +6661,13 @@
+ 
+ 	/* 0220: passive - did the id=0x2d50 firehose request ever reach a
+ 	 * receiver, and who was it? ipc_kmsg_copyout() runs with nothing
+-	 * locked (see its own header comment), so printing here is safe. */
+-	if (ikm_header(kmsg)->msgh_id == 0x2d50) {
++	 * locked (see its own header comment), so printing here is safe.
++	 * 0243: same site, but the boot-arg picks what to trace, so the same
++	 * question can be asked of SpringBoard's stuck sync XPC:
++	 *   kagura_rcv_ids=0x2d50,0x402   hex ids (default 0x2d50, "-" = off)
++	 *   kagura_rcv_comm=misagent      receiver names (default empty)
++	 * With neither set this behaves exactly as 0220 did. */
++	if (kagura_rcv_wanted(ikm_header(kmsg)->msgh_id, space)) {
+ 		extern int task_pid(task_t);
+ 		extern void proc_name(int pid, char *buf, int size);
+ 		char rcomm[32] = {};
+@@ -6548,7 +6680,8 @@
+ 				rcomm[sizeof(rcomm) - 1] = 0;
+ 			}
+ 		}
+-		printf("KAGURA RCV: id=0x2d50 recv_pid=%d recv_comm=%s\n", rpid, rcomm);
++		printf("KAGURA RCV: id=0x%x recv_pid=%d recv_comm=%s\n",
++		    (unsigned int)ikm_header(kmsg)->msgh_id, rpid, rcomm);
+ 	}
+ 
+ 	mr = ipc_kmsg_copyout_header(kmsg, space, option);
