@@ -1,0 +1,35 @@
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 949ad10..ebb82f3 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -111,6 +111,10 @@ sweet_early_set_pstore(uint64_t base)
+  * replay its two-register frame commit. Write-only: raw MDSS reads are
+  * forbidden on this SoC (bus hang / forced reboot). */
+ #define KAGURA_MDP_CTL_PA   0x00900000ULL
++/* 0241: MSM8996 qcom,wdt@9830000 - the shim arms this for 63 s before XNU. */
++#define KAGURA_WDT_PA       0x09830000ULL
++#define KAGURA_WDT_SZ       0x1000u
++#define KAGURA_WDT_EN_OFF   0x0008u
+ #define KAGURA_MDP_CTL_SZ   0x3000u      /* INTF_SEL, INTR, CTL0 */
+ #define KAGURA_MDP_PP_PA    0x00971000ULL
+ #define KAGURA_MDP_PP_SZ    0x1000u      /* PP0_AUTOREFRESH */
+@@ -133,6 +137,19 @@ sweet_early_display_init(void)
+ 	if (kagura_display_ready) {
+ 		return;
+ 	}
++	/* 0241: the shim arms a 63 s hardware watchdog before jumping here and
++	 * expects a CPU3 supervisor to pet it. XNU runs CPU0/CPU1 only, so the
++	 * watchdog bites and resets the SoC with no kernel panic - which is why
++	 * the 0240 boot had a clean 145 KB ramoops and then rebooted itself.
++	 * Disarm it now. Write-only, no WDT register reads (bus hang risk). */
++	{
++		volatile uint32_t *wdt =
++		    (volatile uint32_t *)ml_io_map(KAGURA_WDT_PA, KAGURA_WDT_SZ);
++		if (wdt) {
++			wdt[KAGURA_WDT_EN_OFF / 4] = 0;
++			__asm__ volatile("dsb sy" ::: "memory");
++		}
++	}
+ 	kagura_mdp_ctl = (volatile uint32_t *)ml_io_map(KAGURA_MDP_CTL_PA, KAGURA_MDP_CTL_SZ);
+ 	kagura_mdp_pp  = (volatile uint32_t *)ml_io_map(KAGURA_MDP_PP_PA, KAGURA_MDP_PP_SZ);
+ 	kagura_display_ready = 1;
