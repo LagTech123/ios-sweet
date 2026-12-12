@@ -1,0 +1,49 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 4bee47d..5a8cc18 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -745,14 +745,16 @@ sweet_log_set_fb(volatile uint32_t *fb, unsigned int stride_px,
+ 	 * thread, straight out of this ring. The old live grid cleared the screen
+ 	 * here, replayed the ring into a shadow and never painted it, which is
+ 	 * exactly where 0224 and 0226 froze. */
+-	/* 0230: do not throw the handover away. Point every console write at the
+-	 * buffer AppleCLCD actually presents, so we can never be drawing into a
+-	 * surface nobody scans out. */
+-	extern void sweet_early_fb_repoint(volatile uint32_t *fb);
++	/* 0234: do NOT repoint. `fb` here is fSurface->kernelAddress(), an
++	 * IOSurface that AppleCLCD only shows when present() runs - and nothing
++	 * presents, because backboardd never reaches us. 0230 repointed anyway, so
++	 * every frame after AppleCLCD attached went into an invisible surface
++	 * while the renderer happily logged drawn/committed. Keep drawing into the
++	 * shim framebuffer at 0x83401000, which the MDP really scans out. */
++	(void)fb;
+ 	(void)stride_px;
+ 	(void)cols;
+ 	(void)rows;
+-	sweet_early_fb_repoint(fb);
+ }
+ 
+ 
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index ee75110..d7512bf 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -358,12 +358,16 @@ sweet_console_pull(void)
+ 	}
+ 	/* 0233: the whole-band clean (8.36 MB of dc cvac over a write-combining
+ 	 * mapping) is the prime suspect for the thread dying here. Dropped. */
+-	sweet_pull_note("drawn", ticks, (unsigned int)total);
++	if (ticks <= 3u || (ticks % 10u) == 0u) {
++		sweet_pull_note("drawn", ticks, (unsigned int)total);
++	}
+ 	sweet_early_display_commit();
+ 	/* 0229: silence the push renderer only after this renderer has actually
+ 	 * painted. Previously the flag was set BEFORE the draw and never cleared,
+ 	 * so one bailing pull left the panel frozen for the rest of the boot. */
+-	sweet_pull_note("committed", ticks, (unsigned int)total);
++	if (ticks <= 3u || (ticks % 10u) == 0u) {
++		sweet_pull_note("committed", ticks, (unsigned int)total);
++	}
+ 	pull_active = 1;
+ }
+ 
