@@ -1,6 +1,6 @@
 --- a/osfmk/ipc/ipc_kmsg.c
 +++ b/osfmk/ipc/ipc_kmsg.c
-@@ -3871,6 +3871,81 @@
+@@ -3871,6 +3871,115 @@
  	}
  }
  
@@ -10,6 +10,28 @@
 + * the unlock, the same way the 0250 DEST block reads them. No right is taken or
 + * released, and nothing is printed while a lock is held. */
 +static uint32_t kagura_peer_count;
++static uint32_t kagura_peer_hot_count;
++
++/* The display-services sync call, as 0253 named it: remote=0x203 in SpringBoard
++ * and the xpc reply port remote=0x807. These lines are printed outside the
++ * 96-line budget, so the trace cannot be used up before that call. */
++static const uint32_t kagura_peer_hot_ids[] = {
++	0x00000d4d, 0x00000d51, 0x00000c8d, 0x00000c92,
++	0x00000ca8, 0x000012cb, 0x400000cf
++};
++
++static boolean_t
++kagura_peer_is_hot(uint32_t id)
++{
++	unsigned int i;
++
++	for (i = 0; i < sizeof(kagura_peer_hot_ids) / sizeof(kagura_peer_hot_ids[0]); i++) {
++		if (kagura_peer_hot_ids[i] == id) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
 +
 +void
 +kagura_peer_print(const char *tag, mach_port_name_t name, uint32_t id)
@@ -29,11 +51,23 @@
 +	mach_port_mscount_t mscount = 0;
 +	boolean_t in_space = FALSE;
 +	boolean_t dead = FALSE;
++	boolean_t hot = FALSE;
 +
-+	if (name == MACH_PORT_NULL || kagura_peer_count >= 96) {
++	if (name == MACH_PORT_NULL) {
 +		return;
 +	}
-+	kagura_peer_count++;
++	hot = kagura_peer_is_hot(id);
++	if (hot) {
++		if (kagura_peer_hot_count >= 40) {
++			return;
++		}
++		kagura_peer_hot_count++;
++	} else {
++		if (kagura_peer_count >= 96) {
++			return;
++		}
++		kagura_peer_count++;
++	}
 +
 +	proc_name(pid, pcomm, sizeof(pcomm));
 +	pcomm[sizeof(pcomm) - 1] = 0;
@@ -73,16 +107,16 @@
 +		}
 +	}
 +
-+	printf("KAGURA PEER %s: pid=%d comm=%s tid=%llu name=0x%x id=0x%x srights=%u mscount=%u recv_pid=%d recv_comm=%s in_space=%d dead=%d\n",
++	printf("KAGURA PEER %s: pid=%d comm=%s tid=%llu name=0x%x id=0x%x hot=%d srights=%u mscount=%u recv_pid=%d recv_comm=%s in_space=%d dead=%d\n",
 +	    tag, pid, pcomm, (unsigned long long)thread_tid(current_thread()),
-+	    (unsigned int)name, id, (unsigned int)srights, (unsigned int)mscount,
-+	    rpid, rcomm, (int)in_space, (int)dead);
++	    (unsigned int)name, id, (int)hot, (unsigned int)srights,
++	    (unsigned int)mscount, rpid, rcomm, (int)in_space, (int)dead);
 +}
 +
  static mach_msg_return_t
  ipc_kmsg_copyin_header(
  	ipc_kmsg_t              kmsg,
-@@ -6787,6 +6862,34 @@
+@@ -6787,6 +6896,34 @@
  		    (unsigned int)ikm_header(kmsg)->msgh_id, rpid, rcomm);
  	}
  
