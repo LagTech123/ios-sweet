@@ -1,0 +1,24 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -679,7 +679,7 @@
+  * ring offset of byte n = n % ring size. Read it from a recovery with
+  * tools/sweet-log-pull.sh. Disabled with boot-arg sweetlog=0.
+  */
+-#define SWEET_LOG_SIZE          (4u << 20)
++#define SWEET_LOG_SIZE          (16u << 20)
+ #define SWEET_LOG_BLOCKS        (1 + SWEET_LOG_SIZE / UFS_BLOCK)
+ #define SWEET_LOG_SECS          10u
+ 
+--- a/bsd/dev/kagura_emmc.c
++++ b/bsd/dev/kagura_emmc.c
+@@ -162,8 +162,8 @@
+  * p54-relative LBA 46,500,000 is inside the HFS-free tail of userdata and was
+  * verified all-zero on device; the 0222 payload starts at 46,563,000. */
+ #define KAGURA_SLOG_LBA         46500000u
+-#define KAGURA_SLOG_SECTORS     (8u + 4096u)   /* 4096-byte header area + 4 MiB ring */
+-#define KAGURA_SLOG_RING_SECTS  4096u
++#define KAGURA_SLOG_SECTORS     (8u + 32768u)  /* 4096-byte header area + 16 MiB ring */
++#define KAGURA_SLOG_RING_SECTS  32768u
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ extern uint64_t sweet_log_position(void);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
