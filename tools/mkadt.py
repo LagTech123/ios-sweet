@@ -113,6 +113,15 @@ def build(seed=None, qemu=False, highmem=False):
         # SpringBoard's FBSDisplayMode "infxinf@0x" invalid. 1080x2400 @3x =
         # 360x800 points (like iPhone X class devices).
         ('display-scale', u32(3)),
+        # The real D22AP tree carries these as syscfg placeholders with the
+        # fill-in flag set; mkadt drops flagged props, so iBoot would normally
+        # supply them. The XZ/XZs port (same MSM8996) populates them from
+        # syscfg so MobileGestalt / adid / lsd / backboardd get a complete
+        # identity instead of timing out. Values read from this phone (TWRP).
+        ('serial-number', cstr('CB512BLE81')),
+        ('mlb-serial-number', cstr('CB512BLE81')),
+        ('mac-address-wifi0', bytes.fromhex('00904c45ab3d')),
+        ('mac-address-bluetooth0', bytes.fromhex('00904c45ab3e')),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
         # files), so e.g. DataMigration never records LastSystemVersion and
