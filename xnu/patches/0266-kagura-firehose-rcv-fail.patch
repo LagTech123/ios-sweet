@@ -1,0 +1,67 @@
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index 209f4c1..59de07e 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -1085,11 +1085,62 @@
+ 			if (kagura_rcv_id_skipped(eid)) {
+ 				printf("KAGURA RCVEXEMPT: tid=%llu rcv=0x%x id=0x%x\n",
+ 				    (unsigned long long)thread_tid(self), rcv_name, eid);
+ 				option64 &= ~MACH64_RCV_TIMEOUT;
+ 				msg_timeout = 0;
+ 			}
+ 		}
+ 	}
++	/* 0266: the firehose registration round-trip never returns when logd is
++	 * wedged, and that wait is receive-only, so the 0184/0186 SEND|RCV gate
++	 * cannot see it. Bound it by the id of the request this thread just sent:
++	 * a reply that is already queued is still taken, the timeout only stops
++	 * the endless wait. Ids are hex WITHOUT a 0x prefix, because
++	 * kagura_rcv_hex32() stops at the 'x'. sbxpc_rcv_fail_ms=0 disables. */
++	{
++		extern boolean_t PE_parse_boot_argn(const char *, void *, int);
++		static char fail_ids[128];
++		static uint32_t fail_val[16];
++		static uint32_t fail_ms = 50;
++		static uint32_t fail_hits;
++		static int fail_n = -1;
++
++		if (fail_n < 0) {
++			const char *t;
++			int n = 0;
++
++			fail_n = 0;
++			(void)PE_parse_boot_argn("sbxpc_rcv_fail_ms", &fail_ms,
++			    sizeof(fail_ms));
++			(void)PE_parse_boot_argn("sbxpc_rcv_fail_ids", fail_ids,
++			    sizeof(fail_ids));
++			for (t = fail_ids; *t != '\0' && n < 16; ) {
++				fail_val[n++] = kagura_rcv_hex32(t);
++				while (*t != '\0' && *t != ',')
++					t++;
++				if (*t == ',')
++					t++;
++			}
++			fail_n = n;
++		}
++		if (fail_n > 0 && fail_ms != 0) {
++			uint32_t fid = kagura_last_id((uint32_t)thread_tid(self));
++			int i;
++
++			for (i = 0; i < fail_n; i++) {
++				if (fail_val[i] != fid)
++					continue;
++				option64 |= MACH64_RCV_TIMEOUT;
++				msg_timeout = (mach_msg_timeout_t)fail_ms;
++				if (fail_hits < 64) {
++					fail_hits++;
++					printf("KAGURA RCVFAIL: tid=%llu rcv=0x%x id=0x%x ms=%u\n",
++					    (unsigned long long)thread_tid(self),
++					    rcv_name, fid, (unsigned int)fail_ms);
++				}
++				break;
++			}
++		}
++	}
+ /* rest of mach_msg_trap_receive */
+ 	return MACH_MSG_SUCCESS;
+ }
