@@ -1,0 +1,85 @@
+diff --git a/bsd/sweet_hfs/core/hfs_readwrite.c b/bsd/sweet_hfs/core/hfs_readwrite.c
+--- a/bsd/sweet_hfs/core/hfs_readwrite.c	2026-12-13 16:22:53.606685250 +0100
++++ b/bsd/sweet_hfs/core/hfs_readwrite.c	2026-12-13 16:22:53.607214715 +0100
+@@ -53,6 +53,8 @@
+ 
+ #include <libkern/OSDebug.h>
+ 
++#include <pexpert/pexpert.h>
++
+ #include <miscfs/specfs/specdev.h>
+ 
+ #include <sys/ubc.h>
+@@ -1651,6 +1653,57 @@
+ }
+ 
+ /*
++ * SWEET (kagura): APFS-only fsctl()s, accepted as no-ops.
++ *
++ * PosterBoard creates its poster store through -[NSURL pbf_setPurgable:error:],
++ * which calls ffsctl() with the APFS command 0xc0084a44 (ioctl group 'J',
++ * number 68, mark purgeable).  A built-in HFS+ answers ENOTTY for it, the
++ * method returns generalErrorDomain 0 with errno -1, and
++ * createNewStoreCoordinatorWithPath: then fails for every poster descriptor:
++ * PosterBoard logs "initialPosters is nil; unable to create default poster(s)"
++ * and the lock screen is left without a wallpaper.  APFS's directory
++ * statistics fsctl()s of the same group fail in exactly the same way.
++ *
++ * Every command the switch in hfs_vnop_ioctl() claims is handled before this
++ * point, so only unclaimed 'J' commands reach here.  Each distinct command is
++ * logged once, so a single boot names the whole set.
++ * Boot-arg sweetpurgeable=0 restores the ENOTTY behaviour.
++ */
++static int sweet_hfs_fsctl_noop_enabled = -1;
++static u_long sweet_hfs_fsctl_noop_seen[8];
++static int sweet_hfs_fsctl_noop_count;
++
++static int
++sweet_hfs_fsctl_noop(struct vnode *vp, u_long cmd)
++{
++	int i;
++
++	if (sweet_hfs_fsctl_noop_enabled < 0) {
++		int on = 1;
++
++		(void) PE_parse_boot_argn("sweetpurgeable", &on, sizeof(on));
++		sweet_hfs_fsctl_noop_enabled = on ? 1 : 0;
++	}
++	if (!sweet_hfs_fsctl_noop_enabled) {
++		return (ENOTTY);
++	}
++
++	for (i = 0; i < sweet_hfs_fsctl_noop_count; i++) {
++		if (sweet_hfs_fsctl_noop_seen[i] == cmd) {
++			return (0);
++		}
++	}
++	if (sweet_hfs_fsctl_noop_count <
++	    (int)(sizeof(sweet_hfs_fsctl_noop_seen) / sizeof(sweet_hfs_fsctl_noop_seen[0]))) {
++		sweet_hfs_fsctl_noop_seen[sweet_hfs_fsctl_noop_count++] = cmd;
++		printf("SWEET HFS: fsctl group J number %d (0x%lx) on vnode type %d accepted as a no-op (%d distinct so far)\n",
++		    (int)(cmd & 0xff), cmd, vnode_vtype(vp),
++		    sweet_hfs_fsctl_noop_count);
++	}
++	return (0);
++}
++
++/*
+  * Control filesystem operating characteristics.
+  */
+ int
+@@ -3073,6 +3126,14 @@
+ 		return hfs_cas_bsdflags(hfsmp, vp, ap);
+ 
+ 	default:
++		/*
++		 * SWEET: APFS-only fsctl()s, accepted as no-ops so that
++		 * PosterBoard can create its poster store.  See
++		 * sweet_hfs_fsctl_noop() above.
++		 */
++		if (IOCGROUP(ap->a_command) == 'J') {
++			return (sweet_hfs_fsctl_noop(vp, (u_long)ap->a_command));
++		}
+ 		return (ENOTTY);
+ 	}
+ 
