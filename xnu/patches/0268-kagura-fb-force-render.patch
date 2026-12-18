@@ -1,0 +1,81 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ea1cde0..57cf72e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -20,6 +20,9 @@
+  *      button / auto-lock), else on. Off fades the panel out over a few
+  *      vsyncs (halving each pixel) and keeps it black until on again;
+  *      the panel itself stays powered (AMOLED black pixels are off).
++ *      Boot-arg sweetfb_force=1 ignores the off request (0268): the panel
++ *      stays on and the latest swap is re-presented every fFlushTicks
++ *      even when clients stop sending new ones.
+  *   18 IsMainDisplay,
+  *   28 GetDotPitch, 72 Enable/DisableNotifications [func, refcon, type, 0]
+  * Everything else is accepted and logged once.
+@@ -134,6 +137,7 @@ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ extern "C" void CleanPoC_DcacheRegion_Force(vm_offset_t va, size_t length);
+ static int sweet_fb_clean = 1;	/* boot-arg sweetfb_clean=0 disables */
+ static int sweet_fb_bars = 0;	/* boot-arg sweetfb_bars=1: show colour bars instead of client frames */
++static int sweet_fb_force = 0;	/* boot-arg sweetfb_force=1: ignore display off, keep presenting */
+ 
+ /*
+  * SWEET/0139: the GPU service class QuartzCore looks for. CAMetalContextCreate
+@@ -272,6 +276,11 @@ AppleCLCD::start(IOService *provider)
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+ 	PE_parse_boot_argn("sweetfb_clean", &sweet_fb_clean, sizeof(sweet_fb_clean));
+ 	PE_parse_boot_argn("sweetfb_bars", &sweet_fb_bars, sizeof(sweet_fb_bars));
++	PE_parse_boot_argn("sweetfb_force", &sweet_fb_force, sizeof(sweet_fb_force));
++	if (sweet_fb_force) {
++		IOLog("SWEET FB: sweetfb_force=%d: display off ignored, latest frame held on panel\n",
++		    sweet_fb_force);
++	}
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -337,7 +346,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
+-	if (fb->fPowerOff) {
++	if (fb->fPowerOff && !sweet_fb_force) {
+ 		/* Fade out: halve every channel each vsync, then black, then idle. */
+ 		uint32_t step = fb->fFadeStep;
+ 		if (step <= 6) {
+@@ -361,7 +370,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+ 		if (rec != NULL) {
+ 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+-			fb->fDirty = false;
++			if (!sweet_fb_force) {
++				fb->fDirty = false;    /* force: keep re-presenting the latest swap */
++			}
+ 		}
+ 	}
+ 	IOLockUnlock(fb->fLock);
+@@ -679,14 +690,19 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
+-			IOLockLock(fFB->fLock);
+-			if (off != fFB->fPowerOff) {
+-				fFB->fPowerOff = off;
+-				fFB->fFadeStep = 0;
+-				fFB->fDirty = true;     /* on: redraw the latest frame */
++			if (off && sweet_fb_force) {
++				/* 0268: keep the panel lit and the last frame on screen */
++				IOLog("SWEET FB: display off ignored (sweetfb_force=%d)\n", sweet_fb_force);
++			} else {
++				IOLockLock(fFB->fLock);
++				if (off != fFB->fPowerOff) {
++					fFB->fPowerOff = off;
++					fFB->fFadeStep = 0;
++					fFB->fDirty = true;     /* on: redraw the latest frame */
++				}
++				IOLockUnlock(fFB->fLock);
++				IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 			}
+-			IOLockUnlock(fFB->fLock);
+-			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
