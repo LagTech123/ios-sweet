@@ -1,0 +1,12 @@
+diff --git a/bsd/dev/sweet_pmic.c b/bsd/dev/sweet_pmic.c
+index c563b05..12ca320 100644
+--- a/bsd/dev/sweet_pmic.c
++++ b/bsd/dev/sweet_pmic.c
+@@ -16,6 +16,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <kern/clock.h>		/* delay() */
+ #include <kern/locks.h>
+ #include <machine/machine_routines.h>
+ 
