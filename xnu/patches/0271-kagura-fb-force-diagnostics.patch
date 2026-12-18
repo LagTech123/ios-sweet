@@ -1,0 +1,82 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 57cf72e..46851d1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -412,6 +412,7 @@ get32(const uint8_t *p, uint32_t off)
+ 
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
++static uint32_t sweet_fb_present_log;	/* 0271: force-mode present diagnostics */
+ 
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
+@@ -430,12 +431,17 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
++	if (sweet_fb_force && (sweet_fb_swap_count <= 24 || (sweet_fb_swap_count % 50) == 0)) {
++		IOLog("SWEET FB: swap#%llu seq %u mask 0x%x surf0 %u\n", sweet_fb_swap_count,
++		    get32(rec, 0x50), get32(rec, 0x104), get32(rec, 0x54));
++	}
+ }
+ 
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	uint32_t copied = 0;
+ 
+ 
+ 	if (!fConsolePaused) {
+@@ -544,9 +550,29 @@ AppleCLCD::present(const uint8_t *rec)
+ 					CleanPoC_DcacheRegion_Force((vm_offset_t)dst, (size_t)w * 4);
+ 				}
+ 			}
++			copied++;
+ 		}
+ 		s->release();
+ 	}
++	if (sweet_fb_force) {
++		/* 0271: tell whether the forced frame is real content or all black,
++		 * and which swap record it came from. 440-pixel grid sample. */
++		uint32_t nonblack = 0, total = 0;
++		for (uint32_t y = 0; y < fHeight; y += 96) {
++			volatile uint32_t *row = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++			for (uint32_t x = 0; x < fWidth; x += 48) {
++				total++;
++				if ((row[x] & 0x00ffffff) != 0) {
++					nonblack++;
++				}
++			}
++		}
++		sweet_fb_present_log++;
++		if (sweet_fb_present_log <= 8 || (sweet_fb_present_log % 100) == 0) {
++			IOLog("SWEET FB: force present#%u seq %u mask 0x%x layers %u nonblack %u/%u\n",
++			    sweet_fb_present_log, get32(rec, 0x50), mask, copied, nonblack, total);
++		}
++	}
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	/* 0125: command-mode DSI panel needs an explicit kick after each
+ 	 * blit into the continuous-splash framebuffer at 0x83401000. */
+@@ -690,9 +716,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
++			char who[32];
++			proc_selfname(who, sizeof(who));
+ 			if (off && sweet_fb_force) {
+ 				/* 0268: keep the panel lit and the last frame on screen */
+-				IOLog("SWEET FB: display off ignored (sweetfb_force=%d)\n", sweet_fb_force);
++				IOLog("SWEET FB: display off ignored (sweetfb_force=%d) by %s\n", sweet_fb_force, who);
+ 			} else {
+ 				IOLockLock(fFB->fLock);
+ 				if (off != fFB->fPowerOff) {
+@@ -701,7 +729,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 					fFB->fDirty = true;     /* on: redraw the latest frame */
+ 				}
+ 				IOLockUnlock(fFB->fLock);
+-				IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++				IOLog("SWEET FB: display %s by %s\n", off ? "off" : "on", who);
+ 			}
+ 		}
+ 		break;
