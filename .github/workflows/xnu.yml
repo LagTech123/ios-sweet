@@ -19,6 +19,9 @@ on:
         description: also build the uicache LaunchServices tool
         type: boolean
         default: false
+      runner:
+        description: GitHub-hosted runner label (arm64 default macos-26; also macos-15, macos-latest)
+        default: "macos-26"
   push:
     # kagura added 2026-12-06: build on the working branch without moving main.
     branches: [main, kagura]
@@ -39,9 +42,14 @@ env:
 
 jobs:
   build:
-    # macos-15-intel still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
-    # (Xcode 16 iig emits IORPC.kernelContent, which this xnu lacks). 0234 proved it:
-    runs-on: macos-15
+    # 2026-12-18: default moved macos-15 -> macos-26 (both arm64). The macos-15 arm64
+    # pool stopped handing out runners: jobs cancelled after 15 min with "The job was
+    # not acquired by Runner of type hosted" (runs 49167049882, 50341083032).
+    # macos-26 arm64 ships Xcode 26.x only (oldest Xcode_26.0.1, which the Deps step
+    # picks); macos-15 arm64 has Xcode 16.0. Override with the workflow_dispatch
+    # `runner` input. Not defaulting to macos-15-intel: it worked 2026-12-06 but had
+    # problems afterwards (Homebrew Intel bottles dropped, Xcode/iig differences).
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -154,7 +162,7 @@ jobs:
   uicache:
     # Registered via xnu.yml on main; runs only when explicitly requested.
     if: ${{ inputs.build_uicache == true }}
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
