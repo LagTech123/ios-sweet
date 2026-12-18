@@ -1,16 +1,11 @@
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 209f4c1..59de07e 100644
+index 33af902..111ba03 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -1085,11 +1085,62 @@
- 			if (kagura_rcv_id_skipped(eid)) {
- 				printf("KAGURA RCVEXEMPT: tid=%llu rcv=0x%x id=0x%x\n",
- 				    (unsigned long long)thread_tid(self), rcv_name, eid);
- 				option64 &= ~MACH64_RCV_TIMEOUT;
- 				msg_timeout = 0;
- 			}
+@@ -1060,6 +1060,57 @@ mach_msg_trap_receive(
  		}
  	}
+ 
 +	/* 0266: the firehose registration round-trip never returns when logd is
 +	 * wedged, and that wait is receive-only, so the 0184/0186 SEND|RCV gate
 +	 * cannot see it. Bound it by the id of the request this thread just sent:
@@ -62,6 +57,6 @@ index 209f4c1..59de07e 100644
 +			}
 +		}
 +	}
- /* rest of mach_msg_trap_receive */
- 	return MACH_MSG_SUCCESS;
- }
+ 	if (sync_send != MACH_PORT_NULL) {
+ 		ipc_port_t special_reply_port = ip_object_to_port(object);
+ 		/* link the special reply port to the destination */
